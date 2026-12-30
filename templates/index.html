@@ -618,12 +618,14 @@ function ocr() {
 
     async startJob(files) {
       const BATCH      = 10;
-      const totalFiles = files.length;
-      const totalBatches = Math.ceil(totalFiles / BATCH);
+      const CHUNK      = window.OCR_CHUNK_BYTES || 20 * 1024 * 1024;
+      const fileList   = Array.from(files);
+      const totalFiles = fileList.length;
+      const totalBytes = fileList.reduce((s, f) => s + f.size, 0);
       const session    = (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now());
       const self       = this;
 
-      termLine(`subiendo ${totalFiles} imágenes en ${totalBatches} lote${totalBatches !== 1 ? 's' : ''}...`, 'dim');
+      termLine(`subiendo ${totalFiles} archivo${totalFiles !== 1 ? 's' : ''}...`, 'dim');
       this.pill = `subiendo 0/${totalFiles}`;
       this.running = true;
       this.startTimer();
@@ -646,30 +648,89 @@ function ocr() {
         log.scrollTop = log.scrollHeight;
       };
 
-      try {
-        for (let b = 0; b < totalBatches; b++) {
-          const slice = Array.from(files).slice(b * BATCH, (b + 1) * BATCH);
-          const fd = new FormData();
-          fd.append('session', session);
-          for (const f of slice) fd.append('files', f);
+      let sentBytes = 0;
+      const setProgress = bytesSent => {
+        const frac = totalBytes ? Math.min(1, bytesSent / totalBytes) : 1;
+        const done = Math.round(frac * totalFiles);
+        const pct  = Math.round(frac * 100);
+        document.getElementById('bar').value = pct;
+        self.pill = `subiendo ${done}/${totalFiles}  (${pct}%)`;
+        setUploadLine(`subiendo... (${pct}%)`);
+      };
+      setProgress(0);
 
+      const sendBatch = (batch, batchBytes) => new Promise((resolve, reject) => {
+        const fd = new FormData();
+        fd.append('session', session);
+        for (const f of batch) fd.append('files', f);
+        const base = sentBytes;
+        const xhr = new XMLHttpRequest();
+        xhr.upload.onprogress = ev => {
+          if (!ev.lengthComputable) return;
+          setProgress(base + ev.loaded);
+        };
+        xhr.onload = () => {
+          if (xhr.status === 200) {
+            sentBytes += batchBytes;
+            setProgress(sentBytes);
+            resolve();
+          } else {
+            reject(xhr.responseText || ('HTTP ' + xhr.status));
+          }
+        };
+        xhr.onerror = () => reject('error de red');
+        xhr.open('POST', '/upload-batch?session=' + encodeURIComponent(session));
+        xhr.send(fd);
+      });
+
+      const sendChunked = async file => {
+        for (let offset = 0; offset < file.size; offset += CHUNK) {
+          const blob = file.slice(offset, Math.min(offset + CHUNK, file.size));
+          const base = sentBytes + offset;
           await new Promise((resolve, reject) => {
             const xhr = new XMLHttpRequest();
             xhr.upload.onprogress = ev => {
               if (!ev.lengthComputable) return;
-              const batchFrac = ev.loaded / ev.total;
-              const done = Math.round((b + batchFrac) / totalBatches * totalFiles);
-              const pct  = Math.round((b + batchFrac) / totalBatches * 100);
-              document.getElementById('bar').value = pct;
-              self.pill = `subiendo ${done}/${totalFiles}  (${pct}%)`;
-              setUploadLine(`subiendo... ${done}/${totalFiles} imágenes  (${pct}%)`);
+              setProgress(base + ev.loaded);
             };
-            xhr.onload  = () => xhr.status === 200 ? resolve() : reject(xhr.responseText);
+            xhr.onload = () => {
+              if (xhr.status === 200) resolve();
+              else reject(xhr.responseText || ('HTTP ' + xhr.status));
+            };
             xhr.onerror = () => reject('error de red');
-            xhr.open('POST', '/upload-batch?session=' + encodeURIComponent(session));
-            xhr.send(fd);
+            const url = '/upload-chunk?session=' + encodeURIComponent(session)
+              + '&name=' + encodeURIComponent(file.name)
+              + '&offset=' + offset + '&total=' + file.size;
+            xhr.open('POST', url);
+            xhr.send(blob);
           });
+          setProgress(sentBytes + offset + blob.size);
         }
+        sentBytes += file.size;
+      };
+
+      try {
+        let batch = [];
+        let batchBytes = 0;
+        const flush = async () => {
+          if (!batch.length) return;
+          const actual = batch;
+          const bytes = batchBytes;
+          batch = [];
+          batchBytes = 0;
+          await sendBatch(actual, bytes);
+        };
+        for (const f of fileList) {
+          if (f.size > CHUNK) {
+            await flush();
+            await sendChunked(f);
+            continue;
+          }
+          if (batch.length >= BATCH || (batch.length && batchBytes + f.size > CHUNK)) await flush();
+          batch.push(f);
+          batchBytes += f.size;
+        }
+        await flush();
       } catch (err) {
         termLine('error al subir: ' + err, 'err');
         this.resetUI();
@@ -685,7 +746,7 @@ function ocr() {
       if (!res.ok) { termLine('error al iniciar: ' + await res.text(), 'err'); this.resetUI(); return; }
       uploadLine = null;
       document.getElementById('bar').value = 0;
-      termLine(`upload completo (${totalFiles} imágenes) — iniciando ${this.currentEngine}...`, 'dim');
+      termLine(`subida completa, iniciando ${this.currentEngine}...`, 'dim');
       this.pill = 'procesando';
       this._retryCount = 0; this._sseOffset = 0;
       this.listenStream(0);

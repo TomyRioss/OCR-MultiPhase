@@ -6,7 +6,7 @@ Mapa de funcionalidades existentes en la consola y en la web de OCR-MultiPhase.
 |---|---|
 | LEVANTAR WEB | `python app.py` > http://localhost:5000 |
 | VER INICIO | "/" |
-| SUBIR ARCHIVO | "/" > Botón "subir archivo ▾" > Opción "ZIP / imágenes sueltas" |
+| SUBIR ARCHIVO | "/" > Botón "subir archivo ▾" > Opción "ZIP / imágenes sueltas" (archivos de más de 20 MB por partes de 20 MB, sin tope de 100 MB) |
 | SUBIR CARPETA | "/" > Botón "subir archivo ▾" > Opción "Carpeta (upload)" |
 | VER CSV | "/" > Botón "Ver CSV" |
 | DESCARGAR EXCEL | "/" > Botón "↓ Descargar Excel" |

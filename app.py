@@ -195,6 +195,21 @@ def _start_job(engine_name, imagenes, cleanup_fn=None):
     return "OK"
 
 
+def _extraer_zip_imagenes(zip_path, tmpdir):
+    """Extrae imagenes de un zip sin subcarpetas y sin pisar existentes."""
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            member_name = Path(info.filename).name
+            if not member_name:
+                continue
+            target = tmpdir / member_name
+            if Path(member_name).suffix.lower() in IMG_EXTS and not target.exists():
+                with zf.open(info) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
 @app.post("/upload-batch")
 def upload_batch():
     session_id = request.form.get("session") or request.args.get("session")
@@ -206,15 +221,68 @@ def upload_batch():
     for f in request.files.getlist("files"):
         name = Path(f.filename).name
         if Path(name).suffix.lower() == ".zip":
-            with zipfile.ZipFile(f.stream) as zf:
-                for member in zf.namelist():
-                    member_name = Path(member).name  # sin subcarpetas: evita rutas fuera de tmpdir
-                    target = tmpdir / member_name
-                    if Path(member_name).suffix.lower() in IMG_EXTS and not target.exists():
-                        target.write_bytes(zf.read(member))
+            _extraer_zip_imagenes(f.stream, tmpdir)
             continue
         if Path(name).suffix.lower() in IMG_EXTS:
             f.save(str(tmpdir / name))
+    return "OK"
+
+
+@app.post("/upload-chunk")
+def upload_chunk():
+    session_id = request.args.get("session")
+    raw_name   = request.args.get("name")
+    raw_offset = request.args.get("offset")
+    raw_total  = request.args.get("total")
+    if not session_id or not raw_name:
+        return "session y name requeridos", 400
+    name = Path(raw_name).name
+    ext  = Path(name).suffix.lower()
+    if ext != ".zip" and ext not in IMG_EXTS:
+        return "extension no permitida", 400
+    try:
+        offset = int(raw_offset)
+        total  = int(raw_total)
+    except (TypeError, ValueError):
+        return "offset y total invalidos", 400
+    if offset < 0 or total <= 0 or offset > total:
+        return "offset o total invalidos", 400
+    content_length = request.content_length
+    if content_length is not None and offset + content_length > total:
+        return "chunk excede total", 400
+    if session_id not in _sessions:
+        _sessions[session_id] = Path(tempfile.mkdtemp())
+    tmpdir    = _sessions[session_id]
+    part_path = tmpdir / (name + ".part")
+    actual    = part_path.stat().st_size if part_path.exists() else 0
+    if offset != actual:
+        return "offset no coincide", 409
+    escrito = 0
+    with open(part_path, "ab") as dst:
+        for block in request.stream:
+            if not block:
+                continue
+            if offset + escrito + len(block) > total:
+                dst.close()
+                if offset == 0:
+                    part_path.unlink(missing_ok=True)
+                else:
+                    with open(part_path, "r+b") as f:
+                        f.truncate(offset)
+                return "chunk excede total", 400
+            dst.write(block)
+            escrito += len(block)
+    if offset + escrito < total:
+        return "OK"
+    if ext == ".zip":
+        try:
+            _extraer_zip_imagenes(part_path, tmpdir)
+        except (zipfile.BadZipFile, OSError):
+            part_path.unlink(missing_ok=True)
+            return "ZIP dañado", 400
+        part_path.unlink(missing_ok=True)
+    else:
+        part_path.replace(tmpdir / name)
     return "OK"
 
 
