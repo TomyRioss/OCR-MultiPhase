@@ -101,20 +101,102 @@ def _es_ruido_corto(s: str) -> bool:
     return len(palabras) >= 4 and all(len(w) <= 3 for w in palabras)
 
 
-def _es_nombre(s: str) -> bool:
-    """True si la cadena parece un nombre propio: 2+ palabras, solo letras y coma/guion."""
+_NO_LETRA_TITULAR = r"[^0-9A-Za-zÁÉÍÓÚÜáéíóúüÑñ]"
+
+
+def _es_palabra_titular(palabra: str) -> bool:
+    if re.fullmatch(rf"[{_LETRAS_TITULAR}]+(?:['\-][{_LETRAS_TITULAR}]+)*", palabra):
+        return len(re.findall(rf"[{_LETRAS_TITULAR}]", palabra)) >= 2
+    if re.fullmatch(rf"[{_LETRAS_TITULAR}]+{_NO_LETRA_TITULAR}[{_LETRAS_TITULAR}]+", palabra):
+        return True
+    return False
+
+
+def _es_token_nombre(token: str, permitir_numeros: bool = False) -> bool:
+    core = token.strip(",.;:?!")
+    if not core:
+        return False
+    if re.fullmatch(rf"[{_LETRAS_TITULAR}]", core):
+        return core.isupper()
+    if _es_palabra_titular(core):
+        return True
+    if permitir_numeros and re.fullmatch(r"\d{2,4}", core):
+        return True
+    return False
+
+
+def _es_nombre(s: str, permitir_numeros: bool = False) -> bool:
+    """True si la cadena parece un nombre propio: 2+ palabras, letras/guion o inicial."""
     palabras = s.replace(",", " ").split()
-    return (len(palabras) >= 2
-            and all(re.match(r"[a-zA-ZáéíóúÁÉÍÓÚñÑ'\-]+$", w) for w in palabras)
-            and not re.search(r'\d', s)
-            and not _es_ruido_corto(s))
+    if len(palabras) < 2:
+        return False
+    if not all(_es_token_nombre(w, permitir_numeros) for w in palabras):
+        return False
+    return not _es_ruido_corto(s)
 
 
-def _limpiar_titular(raw: str) -> str:
-    """Filtra solo palabras alfabéticas de 2+ letras y capitaliza."""
-    palabras = [w for w in raw.replace(",", " ").split()
-                if re.match(r"[a-zA-ZáéíóúÁÉÍÓÚñÑ'\-]{2,}$", w)]
-    return " ".join(w.capitalize() for w in palabras)
+_RAZON_SOCIAL_RE = re.compile(
+    r'(?i)(?<=\s)(s\.\s*r\.\s*l\.?|s\.\s*a\.(?:\s*u\.?)?)\s*$'
+)
+
+
+def _separar_sufijo_razon_social(raw: str) -> tuple[str, str]:
+    s = (raw or "").strip()
+    m = _RAZON_SOCIAL_RE.search(s)
+    if not m:
+        return s, ""
+    resto = s[:m.start()].rstrip()
+    if not resto:
+        return s, ""
+    return resto, m.group(1).strip()
+
+
+def _corregir_l_inicial(tokens: list[str]) -> list[str]:
+    """Corrige "l" inicial por "I" solo ante consonante distinta de "l" y en estilo título."""
+    if _estilo_titular(tokens) != "titulo":
+        return tokens
+    corregidos = []
+    for w in tokens:
+        if (re.fullmatch(rf"l[{_LETRAS_TITULAR}]+", w)
+                and _norm(w) not in _PARTICULAS_TITULAR
+                and _norm(w) not in _NOMBRES_CORTOS_REALES):
+            sig = _norm(w[1])
+            if sig.isalpha() and sig not in "aeioul":
+                w = "I" + w[1:]
+        corregidos.append(w)
+    return corregidos
+
+
+def _limpiar_titular(raw: str, permitir_numeros: bool = False) -> str:
+    """Filtra palabras válidas, conserva iniciales mayúsculas y capitaliza."""
+    raw, sufijo = _separar_sufijo_razon_social(raw)
+    bruto = [w.strip(",.;:?!") for w in raw.replace(",", " ").split()]
+    bruto = [w for w in bruto if w]
+    con_letras = [w for w in bruto if re.search(rf"[{_LETRAS_TITULAR}]", w)]
+    todo_minuscula = bool(con_letras) and all(w.islower() for w in con_letras)
+    bruto = _corregir_l_inicial(bruto)
+    salida = []
+    for i, w in enumerate(bruto):
+        if re.fullmatch(rf"[{_LETRAS_TITULAR}]", w):
+            if w.isupper():
+                if (not permitir_numeros and i + 1 < len(bruto)
+                        and re.fullmatch(r"\d+", bruto[i + 1])):
+                    continue
+                salida.append(w)
+                continue
+            if todo_minuscula and w in ("y", "e") and 0 < i < len(bruto) - 1:
+                salida.append(w.capitalize())
+            continue
+        if _es_palabra_titular(w):
+            salida.append(w.capitalize())
+            continue
+        if permitir_numeros and re.fullmatch(r"\d{2,4}", w):
+            salida.append(w)
+            continue
+    limpio = " ".join(salida)
+    if limpio and sufijo:
+        limpio = f"{limpio} {sufijo}"
+    return limpio
 
 
 _LETRAS_TITULAR = r"A-Za-zÁÉÍÓÚÜáéíóúüÑñ"
@@ -132,7 +214,7 @@ _REMBANCO = {
 def _estilo_titular(tokens: list[str]) -> str:
     utiles = []
     for token in tokens:
-        limpio = token.strip(",.;:")
+        limpio = token.strip(",.;:?!")
         if len(limpio) >= 2 and re.search(rf'[{_LETRAS_TITULAR}]', limpio):
             utiles.append(limpio)
     if not utiles:
@@ -150,6 +232,8 @@ def _estilo_titular(tokens: list[str]) -> str:
 
 
 def _coincide_estilo(token: str, estilo: str) -> bool:
+    if len(token) == 1:
+        return token.isupper()
     if estilo == "mayus":
         return token.isupper()
     if estilo == "titulo":
@@ -157,7 +241,23 @@ def _coincide_estilo(token: str, estilo: str) -> bool:
     return True
 
 
-def _quitar_ruido_titular(raw: str) -> str:
+def _ilegible_inicial(token: str) -> bool:
+    norm_mayus = _norm(token).upper()
+    return (
+        2 <= len(token) <= 3 and token.isupper()
+        and (not re.search(r'[AEIOU]', norm_mayus)
+             or bool(re.search(r'[BCDFGHJKLMNÑPQRSTVWXZ]{2,}', norm_mayus)))
+    )
+
+
+def _es_solo_iniciales(tokens: list[str]) -> bool:
+    return (len(tokens) >= 2
+            and all(re.fullmatch(rf"[{_LETRAS_TITULAR}]", t) and t.isupper()
+                    for t in tokens))
+
+
+def _quitar_ruido_titular(raw: str, agresivo_inicio: bool = True,
+                          permitir_numeros: bool = False) -> str:
     """Quita ruido del círculo de iniciales, símbolos pegados y sufijos espurios."""
     s = (raw or "").strip()
     letras = _LETRAS_TITULAR
@@ -172,45 +272,61 @@ def _quitar_ruido_titular(raw: str) -> str:
                 continue
         if s == prev:
             break
-    tokens = [
-        t for t in (re.sub(r'^[_.\-\u2013\u2014|]+', '', x) for x in s.split())
-        if t and re.search(rf'[{letras}0-9]', t)
-    ]
+    tokens = []
+    for x in s.replace(",", " ").split():
+        x = re.sub(r'^[_.\-\u2013\u2014|]+', '', x).strip(",.;:?!")
+        if x and re.search(rf'[{letras}0-9]', x):
+            tokens.append(x)
+    tokens = _corregir_l_inicial(tokens)
     if _es_ruido_corto(" ".join(tokens)):
         return ""
-    while len(tokens) >= 2:
-        actual = tokens[0]
-        limpio = actual.strip(",.;:")
-        if not re.fullmatch(rf'[{letras}]{{1,3}}', limpio):
+    if not _es_solo_iniciales(tokens):
+        while len(tokens) >= 2:
+            actual = tokens[0]
+            if not re.fullmatch(rf'[{letras}]+', actual):
+                break
+            norm_actual = _norm(actual)
+            if len(actual) == 1:
+                if actual.islower():
+                    tokens = tokens[1:]
+                    continue
+                if actual.isupper() and agresivo_inicio:
+                    if _estilo_titular(tokens[1:]) == "mayus":
+                        tokens = tokens[1:]
+                        continue
+                break
+            if len(actual) == 2:
+                if actual.islower():
+                    if norm_actual in _PARTICULAS_TITULAR:
+                        break
+                    tokens = tokens[1:]
+                    continue
+                if norm_actual in _PARTICULAS_TITULAR or norm_actual in _NOMBRES_CORTOS_REALES:
+                    break
+                if actual.isupper():
+                    if _ilegible_inicial(actual):
+                        tokens = tokens[1:]
+                        continue
+                    break
+                if not agresivo_inicio and len(tokens) >= 2:
+                    sig = tokens[1]
+                    if (len(sig) == 2 and re.fullmatch(rf'[{letras}]+', sig)
+                            and ((actual.isupper() and sig.isupper())
+                                 or (_coincide_estilo(actual, "titulo")
+                                     and _coincide_estilo(sig, "titulo")))):
+                        break
+                if re.fullmatch(rf'[{letras}]', tokens[1]) and tokens[1].isupper():
+                    break
+                tokens = tokens[1:]
+                continue
+            if len(actual) == 3 and _ilegible_inicial(actual):
+                tokens = tokens[1:]
+                continue
             break
-        norm_limpio = _norm(limpio)
-        if norm_limpio in _PARTICULAS_TITULAR or norm_limpio in _NOMBRES_CORTOS_REALES:
-            break
-        resto = tokens[1:]
-        adjunto = actual != limpio or bool(re.search(r'[\)\]\}\(|_\-–—]', actual))
-        simbolo_cerca = any(re.search(r'[\)\]\}|_–—]', t) for t in resto[:2])
-        iniciales = "".join(
-            w[0] for w in resto[:len(limpio)]
-            if w and re.match(rf'[{letras}]', w)
-        )
-        coinciden_iniciales = _norm(iniciales) == _norm(limpio)
-        estilo = _estilo_titular(resto)
-        no_coincide = bool(estilo) and not _coincide_estilo(limpio, estilo)
-        norm_mayus = _norm(limpio).upper()
-        ilegible = (
-            len(limpio) <= 3 and limpio.isupper()
-            and (not re.search(r'[AEIOU]', norm_mayus)
-                 or bool(re.search(r'[BCDFGHJKLMNÑPQRSTVWXZ]{2,}', norm_mayus)))
-        )
-        if (adjunto or simbolo_cerca or coinciden_iniciales or no_coincide
-                or ilegible):
-            tokens = resto
-            continue
-        break
     if len(tokens) >= 2:
         estilo = _estilo_titular(tokens[:-1]) or _estilo_titular(tokens)
         while len(tokens) > 1 and estilo:
-            ultimo = tokens[-1].strip(",.;:")
+            ultimo = tokens[-1].strip(",.;:?!")
             if not (1 <= len(ultimo) <= 3):
                 break
             if not re.fullmatch(rf'[{letras}]+', ultimo):
@@ -218,9 +334,12 @@ def _quitar_ruido_titular(raw: str) -> str:
             norm_ultimo = _norm(ultimo)
             if norm_ultimo in _PARTICULAS_TITULAR or norm_ultimo in _NOMBRES_CORTOS_REALES:
                 break
-            ruido_por_estilo = not _coincide_estilo(ultimo, estilo)
-            ruido_corto = len(ultimo) <= 2 and len(tokens) >= 3 and not ultimo.isupper()
-            if not (ruido_por_estilo or ruido_corto):
+            if len(ultimo) == 1:
+                if ultimo.isupper():
+                    break
+                tokens = tokens[:-1]
+                continue
+            if _coincide_estilo(ultimo, estilo):
                 break
             tokens = tokens[:-1]
     if _es_ruido_corto(" ".join(tokens)):
@@ -276,11 +395,32 @@ def es_titular_banco(titular: str) -> bool:
     return _es_linea_banco(titular)
 
 
+def _quitar_banco_pegado_titular(titular: str) -> str:
+    palabras = (titular or "").split()
+    if len(palabras) < 2:
+        return titular or ""
+    ultima = re.sub(r'[^a-z0-9]', '', _norm(palabras[-1]))
+    if not ultima.startswith("banco"):
+        return titular
+    resto = ultima[len("banco"):]
+    for banco in BANCOS_CONOCIDOS:
+        clave = re.sub(r'[^a-z0-9]', '', _norm(banco))
+        if clave and resto.startswith(clave):
+            return " ".join(palabras[:-1])
+    return titular
+
+
 def _tiene_palabra_corrupta(texto: str) -> bool:
     """True si un token mezcla 3+ letras seguidas con dígitos/símbolos (nombre OCR parcial)."""
     for token in texto.split():
-        if (re.search(r"[a-zA-ZáéíóúüÁÉÍÓÚÜñÑ]{3,}", token)
-                and re.search(r"[^a-zA-ZáéíóúüÁÉÍÓÚÜñÑ,'\-]", token)):
+        if not re.search(r"[a-zA-ZáéíóúüÁÉÍÓÚÜñÑ]{3,}", token):
+            continue
+        limpio = re.sub(
+            rf"(?<=[{_LETRAS_TITULAR}]){_NO_LETRA_TITULAR}(?=[{_LETRAS_TITULAR}])",
+            "",
+            token,
+        )
+        if re.search(r"[^a-zA-ZáéíóúüÁÉÍÓÚÜñÑ,'\-]", limpio):
             return True
     return False
 
@@ -337,17 +477,19 @@ def _titular_por_pregunta(lineas: list[str]) -> str:
         return ""
 
     def _resultado(partes: list[str]) -> str:
-        if _tiene_palabra_corrupta(" ".join(partes)):
+        crudo = " ".join(partes)
+        if _tiene_palabra_corrupta(crudo):
             return ""
-        crudo = re.sub(r"[^a-zA-ZáéíóúüÁÉÍÓÚÜñÑ'\-,\s]", " ", " ".join(partes))
-        titular = _limpiar_titular(crudo)
+        limpio = _quitar_ruido_titular(crudo, agresivo_inicio=False, permitir_numeros=True)
+        titular = _limpiar_titular(limpio, permitir_numeros=True)
         return titular if len(titular.split()) >= 2 else ""
 
     partes: list[str] = []
     lineas_nombre = 0
     if resto:
-        if "?" in resto:
-            partes.append(resto.split("?", 1)[0])
+        resto_limpio = resto.rstrip()
+        if resto_limpio.endswith("?"):
+            partes.append(resto_limpio[:-1])
             return _resultado(partes)
         if re.search(r"[a-zA-ZáéíóúüÁÉÍÓÚÜñÑ]", resto):
             partes.append(resto)
@@ -364,8 +506,9 @@ def _titular_por_pregunta(lineas: list[str]) -> str:
             return ""
         if lineas_nombre >= 4:
             return ""
-        if "?" in sig:
-            partes.append(sig.split("?", 1)[0])
+        sig_limpia = sig.rstrip()
+        if sig_limpia.endswith("?"):
+            partes.append(sig_limpia[:-1])
             return _resultado(partes)
         partes.append(sig)
         lineas_nombre += 1
@@ -437,23 +580,29 @@ def _banco_por_layout(lineas: list[str]) -> str:
     return ""
 
 
-def _es_linea_ruido_corta(linea: str) -> bool:
-    palabras = _quitar_ruido_titular(_solo_letras(linea)).split()
+def _es_linea_ruido_corta(linea: str, agresivo_inicio: bool = True,
+                          permitir_numeros: bool = False) -> bool:
+    palabras = _quitar_ruido_titular(
+        _solo_letras(linea), agresivo_inicio=agresivo_inicio,
+        permitir_numeros=permitir_numeros,
+    ).split()
     if len(palabras) != 1:
         return False
-    palabra = palabras[0].strip(",.;:")
+    palabra = palabras[0].strip(",.;:?!")
     if not re.fullmatch(rf'[{_LETRAS_TITULAR}]{{1,3}}', palabra):
         return False
     norm = _norm(palabra)
     return norm not in _PARTICULAS_TITULAR and norm not in _NOMBRES_CORTOS_REALES
 
 
-def _linea_plausible_nombre(linea: str, app_textos: set[str]) -> bool:
+def _linea_plausible_nombre(linea: str, app_textos: set[str],
+                            agresivo_inicio: bool = True,
+                            permitir_numeros: bool = False) -> bool:
     if not linea or linea.strip().endswith("?"):
         return False
     if re.match(r'^titular\b', _norm(linea)):
         return False
-    if _es_linea_ruido_corta(linea):
+    if _es_linea_ruido_corta(linea, agresivo_inicio, permitir_numeros):
         return False
     limpia = _solo_letras(linea)
     if not limpia:
@@ -466,20 +615,30 @@ def _linea_plausible_nombre(linea: str, app_textos: set[str]) -> bool:
         return False
     if re.search(r'\d{3,}', linea):
         return False
-    limpia_ruido = _quitar_ruido_titular(limpia)
+    limpia_ruido = _quitar_ruido_titular(
+        limpia, agresivo_inicio=agresivo_inicio, permitir_numeros=permitir_numeros,
+    )
     if _tiene_palabra_corrupta(limpia_ruido):
         return False
-    if any(not re.search(rf'[{_LETRAS_TITULAR}]', t) for t in limpia_ruido.split()):
-        return False
-    clave = _norm(_limpiar_titular(limpia_ruido))
+    for t in limpia_ruido.split():
+        if re.fullmatch(r'\d+', t):
+            continue
+        if not re.search(rf'[{_LETRAS_TITULAR}]', t):
+            return False
+    clave = _norm(_limpiar_titular(limpia_ruido, permitir_numeros))
     if not clave or clave in app_textos:
         return False
     return True
 
 
-def _titular_arriba_de_cuit(lineas: list[str], idx_cuit: int, app_textos: set[str]) -> str:
+def _titular_arriba_de_cuit(lineas: list[str], idx_cuit: int, app_textos: set[str],
+                            agresivo_inicio: bool = True,
+                            permitir_numeros: bool = False) -> str:
     i = idx_cuit - 1
-    while i >= 0 and (_es_linea_banco(lineas[i]) or _es_linea_ruido_corta(lineas[i])):
+    while i >= 0 and (
+        _es_linea_banco(lineas[i])
+        or _es_linea_ruido_corta(lineas[i], agresivo_inicio, permitir_numeros)
+    ):
         i -= 1
     if i < 0:
         return ""
@@ -487,29 +646,42 @@ def _titular_arriba_de_cuit(lineas: list[str], idx_cuit: int, app_textos: set[st
     linea_baja = lineas[i]
     if linea_baja.strip().endswith("?"):
         return ""
-    if not _linea_plausible_nombre(linea_baja, app_textos):
+    if not _linea_plausible_nombre(linea_baja, app_textos,
+                                   agresivo_inicio, permitir_numeros):
         return ""
 
-    limpia_baja = _limpiar_titular(_quitar_ruido_titular(_solo_letras(linea_baja)))
+    limpia_baja = _limpiar_titular(
+        _quitar_ruido_titular(_solo_letras(linea_baja),
+                              agresivo_inicio=agresivo_inicio,
+                              permitir_numeros=permitir_numeros),
+        permitir_numeros,
+    )
     if not limpia_baja:
         return ""
 
-    if i - 1 >= 0 and _linea_plausible_nombre(lineas[i - 1], app_textos):
-        limpia_alta = _limpiar_titular(_quitar_ruido_titular(_solo_letras(lineas[i - 1])))
-        combinado = _limpiar_titular(f"{limpia_alta} {limpia_baja}")
-        if _es_nombre(combinado):
+    if i - 1 >= 0 and _linea_plausible_nombre(lineas[i - 1], app_textos,
+                                               agresivo_inicio, permitir_numeros):
+        limpia_alta = _limpiar_titular(
+            _quitar_ruido_titular(_solo_letras(lineas[i - 1]),
+                                  agresivo_inicio=agresivo_inicio,
+                                  permitir_numeros=permitir_numeros),
+            permitir_numeros,
+        )
+        combinado = _limpiar_titular(f"{limpia_alta} {limpia_baja}", permitir_numeros)
+        if _es_nombre(combinado, permitir_numeros):
             if _es_linea_banco(combinado):
                 return ""
             return combinado
 
-    if _es_nombre(limpia_baja):
+    if _es_nombre(limpia_baja, permitir_numeros):
         if _es_linea_banco(limpia_baja):
             return ""
         return limpia_baja
     return ""
 
 
-def _titular_antes_de_cuit(lineas: list[str]) -> str:
+def _titular_antes_de_cuit(lineas: list[str], agresivo_inicio: bool = True,
+                           permitir_numeros: bool = False) -> str:
     """Titular en las líneas previas al CUIT de un recorte o foto sin etiqueta "Titular"."""
     app_textos = {
         "nueva transferencia", "verifica los datos", "guardar cuenta",
@@ -519,7 +691,9 @@ def _titular_antes_de_cuit(lineas: list[str]) -> str:
     for i in range(1, len(lineas)):
         if not CUIT_ETIQUETA_RE.search(lineas[i]):
             continue
-        titular = _titular_arriba_de_cuit(lineas, i, app_textos)
+        titular = _titular_arriba_de_cuit(
+            lineas, i, app_textos, agresivo_inicio, permitir_numeros,
+        )
         if titular:
             return titular
     return ""
@@ -546,6 +720,9 @@ def cbu_numero_leido(texto: str) -> str:
 
 def extraer_datos(texto: str) -> dict:
     lineas = [l.strip() for l in texto.splitlines() if l.strip()]
+    es_foto = bool(ETIQUETA_GENERICA_RE.search(texto))
+    agresivo_inicio = es_foto
+    permitir_numeros = not es_foto
 
     # ── TITULAR ──────────────────────────────────────────────────────────────
     # Ancla primaria: "TULAR DE LA CUENTA" (cubre "TITULAR" y el error OCR "FITUTAR")
@@ -560,13 +737,13 @@ def extraer_datos(texto: str) -> dict:
             if _norm(resto).startswith("de la cuenta"):
                 continue
             candidato = _sin_ruido_logo(resto)
-            if _es_nombre(candidato) and not _es_linea_banco(candidato):
-                titular = _limpiar_titular(candidato)
+            if _es_nombre(candidato, permitir_numeros) and not _es_linea_banco(candidato):
+                titular = _limpiar_titular(candidato, permitir_numeros)
             break
         if i + 1 < len(lineas):
             candidato = _sin_ruido_logo(lineas[i + 1])
-            if _es_nombre(candidato) and not _es_linea_banco(candidato):
-                titular = _limpiar_titular(candidato)
+            if _es_nombre(candidato, permitir_numeros) and not _es_linea_banco(candidato):
+                titular = _limpiar_titular(candidato, permitir_numeros)
                 break
     for i, linea in enumerate(lineas):
         if titular:
@@ -582,10 +759,10 @@ def extraer_datos(texto: str) -> dict:
                     break
                 if _es_banco(sig):                # línea de banco → stop
                     break
-                if len(_limpiar_titular(sig)) >= 3:   # descarta ruido OCR tipo ". la ."
+                if len(_limpiar_titular(sig, permitir_numeros)) >= 3:   # descarta ruido OCR tipo ". la ."
                     partes.append(sig)
                 j += 1
-            titular = _limpiar_titular(" ".join(partes))
+            titular = _limpiar_titular(" ".join(partes), permitir_numeros)
             break
 
     if not titular:
@@ -597,12 +774,12 @@ def extraer_datos(texto: str) -> dict:
         for i, linea in enumerate(lineas):
             if re.match(r'^\s*CUIT\s*/\s*CUIL\s*$', linea, re.IGNORECASE) and i > 0:
                 previa = _sin_ruido_logo(lineas[i - 1])
-                if _es_nombre(previa) and not _es_linea_banco(previa):
-                    titular = _limpiar_titular(previa)
+                if _es_nombre(previa, permitir_numeros) and not _es_linea_banco(previa):
+                    titular = _limpiar_titular(previa, permitir_numeros)
                 break
 
     if not titular and not pregunta_transferir:
-        titular = _titular_antes_de_cuit(lineas)
+        titular = _titular_antes_de_cuit(lineas, agresivo_inicio, permitir_numeros)
 
     if not titular and not pregunta_transferir and ETIQUETA_GENERICA_RE.search(texto):
         app_textos = {
@@ -616,11 +793,19 @@ def extraer_datos(texto: str) -> dict:
                 break
             if _es_linea_banco(linea):
                 break
-            if _linea_plausible_nombre(linea, app_textos):
-                bloque.append(_limpiar_titular(_quitar_ruido_titular(_solo_letras(linea))))
+            if _linea_plausible_nombre(linea, app_textos,
+                                       agresivo_inicio, permitir_numeros):
+                bloque.append(_limpiar_titular(
+                    _quitar_ruido_titular(
+                        _solo_letras(linea),
+                        agresivo_inicio=agresivo_inicio,
+                        permitir_numeros=permitir_numeros,
+                    ),
+                    permitir_numeros,
+                ))
         if bloque:
-            combinado = _limpiar_titular(" ".join(bloque[-2:]))
-            if _es_nombre(combinado) and not _es_linea_banco(combinado):
+            combinado = _limpiar_titular(" ".join(bloque[-2:]), permitir_numeros)
+            if _es_nombre(combinado, permitir_numeros) and not _es_linea_banco(combinado):
                 titular = combinado
 
     # Fallback: primera línea post "Nueva Transferencia" que parece nombre propio
@@ -628,8 +813,8 @@ def extraer_datos(texto: str) -> dict:
         for i, linea in enumerate(lineas):
             if "TRANSFERENCIA" in linea.upper():
                 for j in range(i + 1, min(i + 5, len(lineas))):
-                    if _es_nombre(lineas[j]):
-                        titular = _limpiar_titular(lineas[j])
+                    if _es_nombre(lineas[j], permitir_numeros):
+                        titular = _limpiar_titular(lineas[j], permitir_numeros)
                         break
                 break
 
@@ -692,6 +877,8 @@ def extraer_datos(texto: str) -> dict:
 
     if titular and (_es_linea_banco(titular) or _es_ruido_corto(titular)):
         titular = ""
+    if es_foto and titular:
+        titular = _quitar_banco_pegado_titular(titular)
 
     return {
         "titular": titular,
@@ -873,6 +1060,62 @@ def releer_titular_pregunta_vertical(img) -> dict | None:
     if len(titular.split()) < 2 or es_titular_banco(titular):
         return None
     return datos
+
+
+def _titular_recorte_desde_texto(texto: str) -> tuple[bool, str]:
+    lineas = [l.strip() for l in texto.splitlines() if l.strip()]
+    idx_cuit = None
+    for i, linea in enumerate(lineas):
+        if CUIT_ETIQUETA_RE.search(linea):
+            idx_cuit = i
+            break
+    if idx_cuit is None:
+        return False, ""
+    if idx_cuit == 0:
+        return True, ""
+    linea = lineas[idx_cuit - 1]
+    if "destinatario" in _norm(linea):
+        return True, ""
+    if _tiene_palabra_corrupta(linea):
+        return True, ""
+    resto, sufijo = _separar_sufijo_razon_social(linea)
+    limpio = _quitar_ruido_titular(
+        _solo_letras(resto), agresivo_inicio=False, permitir_numeros=True,
+    )
+    titular = _limpiar_titular(limpio, permitir_numeros=True)
+    if sufijo and titular:
+        titular = f"{titular} {sufijo}"
+    if not titular:
+        return True, ""
+    palabras = titular.split()
+    if len(palabras) < 2 and not _es_solo_iniciales(palabras):
+        return True, ""
+    if _es_linea_banco(titular) or _es_ruido_corto(titular):
+        return True, ""
+    return True, titular
+
+
+def releer_titular_recorte(img) -> str:
+    """Relee el nombre de un recorte blanco apaisado sin escalar, usando CUIT/CUIL como ancla."""
+    try:
+        ancho, alto = img.size
+        gris = img.convert("L")
+        x0 = int(ancho * 0.13)
+        zona = gris.crop((x0, 0, ancho, int(alto * 0.50)))
+        texto = ocr_tesseract_pil(zona)
+    except Exception:
+        return ""
+    hay_cuit, titular = _titular_recorte_desde_texto(texto)
+    if not hay_cuit:
+        try:
+            zona = gris.crop((x0, 0, ancho, int(alto * 0.70)))
+            texto = ocr_tesseract_pil(zona)
+        except Exception:
+            return ""
+        hay_cuit, titular = _titular_recorte_desde_texto(texto)
+    if not hay_cuit:
+        return ""
+    return titular
 
 
 def _completar_titular_pregunta_vertical(img, datos: dict) -> dict:

@@ -28,6 +28,8 @@ from extractor_transferencias import (
     titular_pregunta_incompleto,
     titular_releido_mejor,
     releer_titular_pregunta_vertical,
+    releer_titular_recorte,
+    _quitar_banco_pegado_titular,
 )
 
 CAMPOS_REPARAR = [
@@ -326,6 +328,8 @@ def _reparar_apaisada(img: Image.Image, fila: dict) -> dict:
         fila["banco"] = banco_cbu
     else:
         fila["banco"] = _limpiar_banco_reparado(banco_actual, cbu_final)
+    if not es_recorte:
+        titular_actual = _quitar_banco_pegado_titular(titular_actual)
     fila["titular"] = titular_actual
     return fila
 
@@ -403,100 +407,135 @@ def reparar_csv(csv_path: Path, carpeta_imagenes: Path, on_log=None, stop_event=
 
     if not incompletas:
         log("[Reparación] Sin campos vacíos. Nada que reparar.")
-        return
-
-    log(f"[Reparación] {len(incompletas)} filas con campos vacíos")
+    else:
+        log(f"[Reparación] {len(incompletas)} filas con campos vacíos")
 
     recuperados = 0
+    cambios = 0
+    ultimo_guardado = 0
+    procesadas = 0
     if debug_dir:
         debug_dir.mkdir(parents=True, exist_ok=True)
 
-    for idx, i in enumerate(incompletas, 1):
+    def guardar():
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(filas)
+
+    incompletas_set = set(incompletas)
+    for i, fila_original in enumerate(filas):
         if stop_event and stop_event.is_set():
             log("[Reparación] detenido por el usuario")
             break
-        fila = filas[i]
+        es_incompleta = i in incompletas_set
+        cbu_fila = (fila_original.get("CBU") or "").strip()
+        if not es_incompleta and cbu_fila == "N/A":
+            continue
+        fila = dict(fila_original)
         nombre = fila.get("imagen", "") or fila.get("name", "")
         img_path = carpeta_imagenes / nombre
+        idx = i + 1
 
         if not img_path.exists():
-            log(f"[{idx}/{len(incompletas)}] {nombre} — imagen no encontrada, skip")
+            if es_incompleta:
+                log(f"[{idx}/{len(filas)}] {nombre} - imagen no encontrada, skip")
             continue
 
         try:
             img = Image.open(img_path)
         except Exception as e:
-            log(f"[{idx}/{len(incompletas)}] {nombre} — error al abrir imagen: {e}")
+            if es_incompleta:
+                log(f"[{idx}/{len(filas)}] {nombre} - error al abrir imagen: {e}")
+            else:
+                log(f"[Reparación] {nombre}: imagen dañada, skip")
             continue
 
-        if es_imagen_apaisada(img):
-            antes = dict(fila)
+        procesadas += 1
+        if procesadas % 50 == 0:
+            log(f"[Reparación] progreso: {procesadas} de {len(filas)} imágenes")
+
+        antes = dict(fila)
+        error_reparacion = False
+        try:
+            if es_incompleta:
+                if es_imagen_apaisada(img):
+                    try:
+                        fila = _reparar_apaisada(img, fila)
+                    except Exception as e:
+                        error_reparacion = True
+                        log(f"[{idx}/{len(filas)}] {nombre}: error al reparar imagen: {e}")
+                        continue
+                else:
+                    if ((fila.get("CBU") or "").strip() != "N/A"
+                            and img.height > img.width
+                            and titular_pregunta_incompleto(fila.get("titular") or "")):
+                        try:
+                            datos_titular = releer_titular_pregunta_vertical(img)
+                        except Exception as e:
+                            datos_titular = None
+                            error_reparacion = True
+                            log(f"[{idx}/{len(filas)}] {nombre}: titular error: {e}")
+                        if datos_titular:
+                            nuevo_titular = (datos_titular.get("titular") or "").strip()
+                            if titular_releido_mejor(fila.get("titular") or "", nuevo_titular):
+                                fila["titular"] = nuevo_titular
+                                log(f"[{idx}/{len(filas)}] {nombre}: titular ok {nuevo_titular}")
+
+                    for campo, motor in CAMPOS_REPARAR:
+                        if campo == "CBU" and fila.get("CBU") == "N/A":
+                            continue
+                        if not _campo_vacio(fila.get(campo, "")):
+                            continue
+
+                        try:
+                            debug_path = None
+                            if debug_dir and motor == "tesseract_banco":
+                                stem = Path(nombre).stem
+                                debug_path = debug_dir / f"{stem}_banco_crop.png"
+                            texto = _ocr_con_motor(img, motor, debug_path=debug_path)
+                            datos = extraer_datos(texto)
+                            valor = datos.get(campo, "")
+                            if valor:
+                                fila[campo] = valor
+                                log(f"[{idx}/{len(filas)}] {nombre} - {campo} -> {motor} ok {valor}")
+                            else:
+                                log(f"[{idx}/{len(filas)}] {nombre} - {campo} -> {motor} sin dato")
+                        except Exception as e:
+                            error_reparacion = True
+                            log(f"[{idx}/{len(filas)}] {nombre} - {campo} -> {motor} error: {e}")
+
+            cbu_post = (fila.get("CBU") or "").strip()
             try:
-                fila = _reparar_apaisada(img, fila)
+                if (cbu_post != "N/A" and es_imagen_apaisada(img)
+                        and _fondo_casi_blanco(img)):
+                    releido = releer_titular_recorte(img)
+                    if releido:
+                        fila["titular"] = releido
             except Exception as e:
-                log(f"[{idx}/{len(incompletas)}] {nombre}: error al reparar imagen: {e}")
-                img.close()
-                continue
+                if not error_reparacion:
+                    log(f"[Reparación] {nombre}: error al releer el nombre: {e}")
+
             cambiados = [
                 campo for campo in ("CBU", "CUIT", "banco", "titular")
                 if (fila.get(campo) or "").strip() != (antes.get(campo) or "").strip()
             ]
-            recuperados += sum(1 for c in cambiados if (fila.get(c) or "").strip())
             if cambiados:
-                log(f"[{idx}/{len(incompletas)}] {nombre} - apaisada: {', '.join(cambiados)}")
-            img.close()
-            filas[i] = fila
-            with open(csv_path, "w", encoding="utf-8", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-                writer.writeheader()
-                writer.writerows(filas)
-            continue
-
-        if ((fila.get("CBU") or "").strip() != "N/A"
-                and img.height > img.width
-                and titular_pregunta_incompleto(fila.get("titular") or "")):
-            try:
-                datos_titular = releer_titular_pregunta_vertical(img)
-            except Exception as e:
-                datos_titular = None
-                log(f"[{idx}/{len(incompletas)}] {nombre}: titular error: {e}")
-            if datos_titular:
-                nuevo_titular = (datos_titular.get("titular") or "").strip()
-                if titular_releido_mejor(fila.get("titular") or "", nuevo_titular):
-                    fila["titular"] = nuevo_titular
-                    recuperados += 1
-                    log(f"[{idx}/{len(incompletas)}] {nombre}: titular ✓ {nuevo_titular}")
-
-        for campo, motor in CAMPOS_REPARAR:
-            if campo == "CBU" and fila.get("CBU") == "N/A":
-                continue
-            if not _campo_vacio(fila.get(campo, "")):
-                continue
-
-            try:
-                debug_path = None
-                if debug_dir and motor == "tesseract_banco":
-                    stem = Path(nombre).stem
-                    debug_path = debug_dir / f"{stem}_banco_crop.png"
-                texto = _ocr_con_motor(img, motor, debug_path=debug_path)
-                datos = extraer_datos(texto)
-                valor = datos.get(campo, "")
-                if valor:
-                    fila[campo] = valor
-                    recuperados += 1
-                    log(f"[{idx}/{len(incompletas)}] {nombre} — {campo} → {motor} ✓ {valor}")
+                filas[i] = fila
+                cambios += 1
+                recuperados += sum(1 for c in cambiados if (fila.get(c) or "").strip())
+                if es_incompleta and es_imagen_apaisada(img):
+                    log(f"[{idx}/{len(filas)}] {nombre} - apaisada: {', '.join(cambiados)}")
                 else:
-                    log(f"[{idx}/{len(incompletas)}] {nombre} — {campo} → {motor} ✗")
-            except Exception as e:
-                log(f"[{idx}/{len(incompletas)}] {nombre} — {campo} → {motor} error: {e}")
+                    log(f"[Reparación] {nombre}: {', '.join(cambiados)}")
+                if cambios - ultimo_guardado >= 25:
+                    guardar()
+                    ultimo_guardado = cambios
+        finally:
+            img.close()
 
-        img.close()
-        filas[i] = fila
-
-        with open(csv_path, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(filas)
+    if cambios > ultimo_guardado:
+        guardar()
 
     log(f"[Reparación] completada: {recuperados} campos recuperados en {len(incompletas)} filas")
 

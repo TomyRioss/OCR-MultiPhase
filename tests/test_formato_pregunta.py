@@ -133,6 +133,119 @@ class TestFormatoPregunta(unittest.TestCase):
         self.assertEqual(datos["titular"], "")
 
 
+class TestTitularPreguntaFicticio(unittest.TestCase):
+    def _titular(self, nombre):
+        lineas = [
+            "¿Le querés transferir a",
+            f"{nombre}?",
+            "CUIT: 27 - 12345678 - 0",
+            "Banco G Provincia BA",
+            "CBU 0140000000000000000001",
+            "No es a quien busco",
+        ]
+        return TestFormatoPregunta._titular_por_pregunta(self, lineas)
+
+    def test_conserva_final_de_dos_letras(self):
+        casos = [
+            ("Ficticio Marcelo Ra", "Ficticio Marcelo Ra"),
+            ("Ficticia Maria Ce", "Ficticia Maria Ce"),
+            ("Ficticio Ignacio Ma", "Ficticio Ignacio Ma"),
+            ("Ficticio Marcelo Ed", "Ficticio Marcelo Ed"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_final_de_una_letra_mayuscula(self):
+        casos = [
+            ("Ficticio Pedro Jose Y", "Ficticio Pedro Jose Y"),
+            ("Ficticia Karina A", "Ficticia Karina A"),
+            ("Ficticio Pedro E.", "Ficticio Pedro E"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_letra_suelta_en_el_medio(self):
+        casos = [
+            ("Fict A Vanesa Alejandra", "Fict A Vanesa Alejandra"),
+            ("FICTICIO P JOSE", "Ficticio P Jose"),
+            ("CAMPOS Y FICTICIOS SA", "Campos Y Ficticios Sa"),
+            ("DANIEL A,FICTICIO", "Daniel A Ficticio"),
+            ("VIERA DE L FICTICIO", "Viera De L Ficticio"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_comienzo_de_una_o_dos_letras(self):
+        casos = [
+            ("Pe A Sergio Ficticio", "Pe A Sergio Ficticio"),
+            ("D Ficticio Marcelo", "D Ficticio Marcelo"),
+            ("U Ates Ficticio Omar", "U Ates Ficticio Omar"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_solo_iniciales(self):
+        self.assertEqual(self._titular("J     C     C"), "J C C")
+        self.assertEqual(self._titular("R B G"), "R B G")
+
+    def test_conserva_numero_en_razon_social(self):
+        self.assertEqual(
+            self._titular("ASOC COOP FICTICIA N 40"),
+            "Asoc Coop Ficticia N 40",
+        )
+
+    def test_conserva_caracter_raro_entre_letras(self):
+        self.assertEqual(self._titular("Mu#oz Ficticia"), "Mu#oz Ficticia")
+        self.assertEqual(self._titular("Nu?ez Ficticio"), "Nu?ez Ficticio")
+
+    def test_no_une_particulas_con_el_nombre(self):
+        for crudo in ("De Ficticio", "Di Ficticio", "Da Ficticio"):
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), crudo)
+
+    def test_quita_ruido_de_letras_minusculas_al_comienzo(self):
+        casos = [
+            ("e FICTICIO OMAR", "Ficticio Omar"),
+            ("e e e Ficticio Uma", "Ficticio Uma"),
+            ("oO e Ficticia Vera", "Ficticia Vera"),
+            ("Oe Ficticio Palacio", "Ficticio Palacio"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_quita_digito_o_letra_minuscula_al_final(self):
+        self.assertEqual(self._titular("Ficticia Soledad 7"), "Ficticia Soledad")
+        self.assertEqual(self._titular("Ficticio Edga y"), "Ficticio Edga")
+
+    def test_l_minuscula_inicial_solo_es_i_ante_consonante(self):
+        casos = [
+            ("Avila lvan Ficticio", "Avila Ivan Ficticio"),
+            ("lvone Ficticio", "Ivone Ficticio"),
+            ("lris Ficticio", "Iris Ficticio"),
+            ("Jose luis Ficticio", "Jose Luis Ficticio"),
+            ("lara Ficticia", "Lara Ficticia"),
+            ("llanos Ficticio", "Llanos Ficticio"),
+            ("Ficticio Marcelo lg", "Ficticio Marcelo Ig"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_pedazos_de_dos_letras_por_ene_partida(self):
+        casos = [
+            ("Nu Ez Vanesa Ficticia", "Nu Ez Vanesa Ficticia"),
+            ("MU OZ FICTICIO WALTER", "Mu Oz Ficticio Walter"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+
 class TestTitularReleidoMejor(unittest.TestCase):
     def test_mejora_letra_corregida(self):
         self.assertTrue(extractor.titular_releido_mejor("Rf Ficticio", "Carla Ficticio"))

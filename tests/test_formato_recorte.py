@@ -1,6 +1,9 @@
 import csv
+import io
+import random
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -11,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bancos_cbu import cbu_valido, cuit_valido
 from extractor_transferencias import extraer_datos
+import extractor_transferencias as extractor
 import repair
 
 
@@ -395,6 +399,106 @@ class TestRecorteCasosFicticios(unittest.TestCase):
         self.assertEqual(self._titular("LI WEI"), "Li Wei")
         self.assertEqual(self._titular("ANA PAZ"), "Ana Paz")
 
+    def test_conserva_final_de_dos_letras_en_recorte(self):
+        casos = [
+            ("Ficticio Marcelo Ra", "Ficticio Marcelo Ra"),
+            ("Ficticia Maria Ce", "Ficticia Maria Ce"),
+            ("Ficticio Ignacio Ma", "Ficticio Ignacio Ma"),
+            ("Ficticio Marcelo Ed", "Ficticio Marcelo Ed"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_final_de_una_letra_mayuscula_en_recorte(self):
+        casos = [
+            ("Ficticio Pedro Jose Y", "Ficticio Pedro Jose Y"),
+            ("Ficticia Karina A", "Ficticia Karina A"),
+            ("Ficticio Pedro E.", "Ficticio Pedro E"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_letra_suelta_en_el_medio_en_recorte(self):
+        casos = [
+            ("Fict A Vanesa Alejandra", "Fict A Vanesa Alejandra"),
+            ("FICTICIO P JOSE", "Ficticio P Jose"),
+            ("CAMPOS Y FICTICIOS SA", "Campos Y Ficticios Sa"),
+            ("DANIEL A,FICTICIO", "Daniel A Ficticio"),
+            ("VIERA DE L FICTICIO", "Viera De L Ficticio"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_comienzo_de_una_o_dos_letras_en_recorte(self):
+        casos = [
+            ("Pe A Sergio Ficticio", "Pe A Sergio Ficticio"),
+            ("D Ficticio Marcelo", "D Ficticio Marcelo"),
+            ("U Ates Ficticio Omar", "U Ates Ficticio Omar"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_solo_iniciales_en_recorte(self):
+        self.assertEqual(self._titular("J     C     C"), "J C C")
+        self.assertEqual(self._titular("R B G"), "R B G")
+
+    def test_conserva_numero_en_razon_social_en_recorte(self):
+        self.assertEqual(
+            self._titular("ASOC COOP FICTICIA N 40"),
+            "Asoc Coop Ficticia N 40",
+        )
+
+    def test_conserva_caracter_raro_entre_letras_en_recorte(self):
+        self.assertEqual(self._titular("Mu#oz Ficticia"), "Mu#oz Ficticia")
+        self.assertEqual(self._titular("Nu?ez Ficticio"), "Nu?ez Ficticio")
+
+    def test_no_une_particulas_con_el_nombre_en_recorte(self):
+        for crudo in ("De Ficticio", "Di Ficticio", "Da Ficticio"):
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), crudo)
+
+    def test_quita_ruido_de_letras_minusculas_al_comienzo_en_recorte(self):
+        casos = [
+            ("e FICTICIO OMAR", "Ficticio Omar"),
+            ("e e e Ficticio Uma", "Ficticio Uma"),
+            ("oO e Ficticia Vera", "Ficticia Vera"),
+            ("Oe Ficticio Palacio", "Ficticio Palacio"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_quita_digito_o_letra_minuscula_al_final_en_recorte(self):
+        self.assertEqual(self._titular("Ficticia Soledad 7"), "Ficticia Soledad")
+        self.assertEqual(self._titular("Ficticio Edga y"), "Ficticio Edga")
+
+    def test_l_minuscula_inicial_solo_es_i_ante_consonante_en_recorte(self):
+        casos = [
+            ("Avila lvan Ficticio", "Avila Ivan Ficticio"),
+            ("lvone Ficticio", "Ivone Ficticio"),
+            ("lris Ficticio", "Iris Ficticio"),
+            ("Jose luis Ficticio", "Jose Luis Ficticio"),
+            ("lara Ficticia", "Lara Ficticia"),
+            ("llanos Ficticio", "Llanos Ficticio"),
+            ("Ficticio Marcelo lg", "Ficticio Marcelo Ig"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
+    def test_conserva_pedazos_de_dos_letras_por_ene_partida_en_recorte(self):
+        casos = [
+            ("Nu Ez Vanesa Ficticia", "Nu Ez Vanesa Ficticia"),
+            ("MU OZ FICTICIO WALTER", "Mu Oz Ficticio Walter"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                self.assertEqual(self._titular(crudo), esperado)
+
     def test_etiqueta_titular_en_misma_linea_en_recorte(self):
         numero = _cbu("07200000000000010000")
         texto = (
@@ -411,6 +515,337 @@ class TestRecorteCasosFicticios(unittest.TestCase):
             f"CBU {numero}\n"
         )
         self.assertEqual(extraer_datos(texto_corto)["titular"], "")
+
+
+class TestReleerTitularRecorte(unittest.TestCase):
+    def _texto(self, nombre="Ficticio Diego", cuit="27-12345678-0"):
+        return (
+            f"{nombre}\n"
+            f"CUIT: {cuit}\n"
+            "Santander\n"
+            "CBU 0720000000000000000001\n"
+        )
+
+    def _img(self, tamano=(1000, 200), color=(255, 255, 255)):
+        return Image.new("RGB", tamano, color)
+
+    def test_recorte_gris_sin_escalar_zona_superior(self):
+        vistas = []
+
+        def fake(img):
+            vistas.append((img.mode, img.size))
+            return self._texto()
+
+        with mock.patch.object(extractor, "ocr_tesseract_pil", side_effect=fake):
+            self.assertEqual(extractor.releer_titular_recorte(self._img()), "Ficticio Diego")
+        self.assertEqual(vistas, [("L", (870, 100))])
+
+    def test_conserva_inicial_al_comienzo_y_limpia_final(self):
+        casos = [
+            ("D Ficticio\n", "D Ficticio"),
+            ("Ficticio Diego y\n", "Ficticio Diego"),
+            ("Ficticio Diego 7\n", "Ficticio Diego"),
+            ("Ficticio Diego &\n", "Ficticio Diego"),
+        ]
+        for linea, esperado in casos:
+            with self.subTest(linea=linea):
+                with mock.patch.object(
+                    extractor, "ocr_tesseract_pil", return_value=self._texto(linea.rstrip("\n"))
+                ):
+                    self.assertEqual(extractor.releer_titular_recorte(self._img()), esperado)
+
+    def test_solo_iniciales_se_conservan(self):
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value=self._texto("R B G")
+        ):
+            self.assertEqual(extractor.releer_titular_recorte(self._img()), "R B G")
+
+    def test_menos_de_dos_palabras_se_descarta(self):
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value=self._texto("Ficticio")
+        ):
+            self.assertEqual(extractor.releer_titular_recorte(self._img()), "")
+
+    def test_sin_cuit_reintenta_70_y_luego_lee(self):
+        alturas = []
+
+        def fake(img):
+            alturas.append(img.height)
+            if len(alturas) == 1:
+                return "Ficticio Diego\nSantander\n"
+            return self._texto()
+
+        with mock.patch.object(extractor, "ocr_tesseract_pil", side_effect=fake):
+            self.assertEqual(extractor.releer_titular_recorte(self._img()), "Ficticio Diego")
+        self.assertEqual(alturas, [100, 140])
+
+    def test_sin_cuit_en_ambos_devuelve_vacio(self):
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value="Ficticio Diego\nSantander\n"
+        ) as mock_ocr:
+            self.assertEqual(extractor.releer_titular_recorte(self._img()), "")
+        self.assertEqual(mock_ocr.call_count, 2)
+
+    def test_banco_encabezado_y_simbolos_rotos_se_descartan(self):
+        casos = [
+            "Banco Galicia",
+            "Destinatario/a",
+            "Destinatario/a Xx Ficticio",
+            "Ficticio Dieg0",
+            "Ficticio #raro",
+        ]
+        for nombre in casos:
+            with self.subTest(nombre=nombre):
+                with mock.patch.object(
+                    extractor, "ocr_tesseract_pil", return_value=self._texto(nombre)
+                ):
+                    self.assertEqual(extractor.releer_titular_recorte(self._img()), "")
+
+    def test_l_minuscula_en_estilo_titulo_es_i(self):
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value=self._texto("Avila lvan Ficticio")
+        ):
+            self.assertEqual(
+                extractor.releer_titular_recorte(self._img()),
+                "Avila Ivan Ficticio",
+            )
+
+    def test_conserva_pedazos_de_dos_letras_por_ene_partida_al_releer(self):
+        casos = [
+            ("Nu Ez Vanesa Ficticia", "Nu Ez Vanesa Ficticia"),
+            ("MU OZ FICTICIO WALTER", "Mu Oz Ficticio Walter"),
+        ]
+        for crudo, esperado in casos:
+            with self.subTest(crudo=crudo):
+                with mock.patch.object(
+                    extractor,
+                    "ocr_tesseract_pil",
+                    return_value=self._texto(crudo),
+                ):
+                    self.assertEqual(
+                        extractor.releer_titular_recorte(self._img()),
+                        esperado,
+                    )
+
+    def test_sufijos_razon_social_se_conservan(self):
+        for sufijo in ("S.r.l.", "S.R.L.", "S.A."):
+            with self.subTest(sufijo=sufijo):
+                nombre = f"Asoc Coop Ficticia {sufijo}"
+                with mock.patch.object(
+                    extractor, "ocr_tesseract_pil", return_value=self._texto(nombre)
+                ):
+                    self.assertEqual(extractor.releer_titular_recorte(self._img()), nombre)
+
+
+class TestReparacionRelecturaRecorte(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.cbu = _cbu("07200000000000010000")
+        self.cuit = _cuit("2712345678")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        super().tearDown()
+
+    def _fila(self, imagen="imagen.png", titular="Ficticio Original", cbu=None):
+        return {
+            "imagen": imagen,
+            "CBU": self.cbu if cbu is None else cbu,
+            "CUIT": self.cuit,
+            "titular": titular,
+            "banco": "Galicia",
+        }
+
+    def _csv(self, filas, tamano=(800, 160), color=(255, 255, 255)):
+        for nombre in {f["imagen"] for f in filas}:
+            Image.new("RGB", tamano, color).save(self.tmp / nombre)
+        csv_path = self.tmp / "datos.csv"
+        campos = ["imagen", "CBU", "CUIT", "titular", "banco"]
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=campos)
+            writer.writeheader()
+            writer.writerows(filas)
+        return csv_path
+
+    def _leer(self, csv_path):
+        with open(csv_path, encoding="utf-8", newline="") as f:
+            return list(csv.DictReader(f))
+
+    def _texto(self, nombre="Ficticio Nuevo"):
+        return (
+            f"{nombre}\n"
+            f"CUIT: {self.cuit}\n"
+            "Santander\n"
+            f"CBU {self.cbu}\n"
+        )
+
+    def test_fila_completa_con_ruido_icono_se_corrige_sin_tocar_otros_campos(self):
+        fila = self._fila(titular="Q Ficticio Olga")
+        fila["banco"] = "Galicia"
+        csv_path = self._csv([fila])
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value=self._texto("Ficticio Olga")
+        ) as mock_ocr:
+            repair.reparar_csv(csv_path, self.tmp)
+        self.assertTrue(mock_ocr.called)
+        salida = self._leer(csv_path)[0]
+        self.assertEqual(salida["titular"], "Ficticio Olga")
+        self.assertEqual(salida["CBU"], self.cbu)
+        self.assertEqual(salida["CUIT"], self.cuit)
+        self.assertEqual(salida["banco"], "Galicia")
+
+    def test_fila_cvu_no_se_relee(self):
+        fila = self._fila(titular="Q Ficticio Olga", cbu="N/A")
+        csv_path = self._csv([fila])
+        with mock.patch.object(extractor, "ocr_tesseract_pil") as mock_ocr:
+            repair.reparar_csv(csv_path, self.tmp)
+        mock_ocr.assert_not_called()
+        salida = self._leer(csv_path)[0]
+        self.assertEqual(salida["titular"], "Q Ficticio Olga")
+        self.assertEqual(salida["CBU"], "N/A")
+
+    def test_foto_no_se_relee(self):
+        fila = self._fila(titular="Q Ficticio Olga")
+        csv_path = self._csv([fila], color=(170, 170, 170))
+        with mock.patch.object(extractor, "ocr_tesseract_pil") as mock_ocr:
+            repair.reparar_csv(csv_path, self.tmp)
+        mock_ocr.assert_not_called()
+        self.assertEqual(self._leer(csv_path)[0]["titular"], "Q Ficticio Olga")
+
+    def test_vertical_no_se_relee(self):
+        fila = self._fila(titular="Q Ficticio Olga")
+        csv_path = self._csv([fila], tamano=(120, 300))
+        with mock.patch.object(extractor, "ocr_tesseract_pil") as mock_ocr:
+            repair.reparar_csv(csv_path, self.tmp)
+        mock_ocr.assert_not_called()
+        self.assertEqual(self._leer(csv_path)[0]["titular"], "Q Ficticio Olga")
+
+    def test_relectura_vacia_conserva_original(self):
+        fila = self._fila(titular="Ficticio Original")
+        csv_path = self._csv([fila])
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value="Ficticio Nuevo\nSantander\n"
+        ) as mock_ocr:
+            repair.reparar_csv(csv_path, self.tmp)
+        self.assertEqual(mock_ocr.call_count, 2)
+        salida = self._leer(csv_path)[0]
+        self.assertEqual(salida["titular"], "Ficticio Original")
+        self.assertEqual(salida["CBU"], self.cbu)
+        self.assertEqual(salida["CUIT"], self.cuit)
+        self.assertEqual(salida["banco"], "Galicia")
+
+    def test_imagen_danada_no_corta_el_lote(self):
+        filas = [
+            self._fila(imagen="rota.png", titular="Ficticio Original"),
+            self._fila(imagen="ok.png", titular="Ficticio Original"),
+        ]
+        csv_path = self._csv(filas)
+        (self.tmp / "rota.png").write_bytes(b"no-es-una-imagen")
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value=self._texto()
+        ):
+            repair.reparar_csv(csv_path, self.tmp)
+        salida = self._leer(csv_path)
+        self.assertEqual(salida[0]["titular"], "Ficticio Original")
+        self.assertEqual(salida[1]["titular"], "Ficticio Nuevo")
+
+    def _escribir_png_truncado(self, nombre="rota.png"):
+        img = Image.frombytes(
+            "RGB", (800, 160), random.Random(7).randbytes(800 * 160 * 3)
+        )
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        datos = buf.getvalue()
+        (self.tmp / nombre).write_bytes(datos[:len(datos) // 2])
+
+    def test_png_truncado_completa_no_corta_el_lote(self):
+        filas = [
+            self._fila(imagen="rota.png", titular="Ficticio Roto"),
+            self._fila(imagen="ok.png", titular="Ficticio Original"),
+        ]
+        csv_path = self._csv(filas)
+        self._escribir_png_truncado()
+        logs = []
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value=self._texto()
+        ) as mock_ocr:
+            repair.reparar_csv(csv_path, self.tmp, on_log=logs.append)
+        self.assertEqual(mock_ocr.call_count, 1)
+        salida = self._leer(csv_path)
+        self.assertEqual(salida[0]["titular"], "Ficticio Roto")
+        self.assertEqual(salida[0]["CBU"], self.cbu)
+        self.assertEqual(salida[0]["CUIT"], self.cuit)
+        self.assertEqual(salida[0]["banco"], "Galicia")
+        self.assertEqual(salida[1]["titular"], "Ficticio Nuevo")
+        errores = [
+            m for m in logs
+            if "rota.png" in m and "error al releer el nombre" in m
+        ]
+        self.assertEqual(len(errores), 1)
+
+    def test_png_truncado_incompleta_no_corta_el_lote(self):
+        filas = [
+            self._fila(imagen="rota.png", titular=""),
+            self._fila(imagen="ok.png", titular="Ficticio Original"),
+        ]
+        csv_path = self._csv(filas)
+        self._escribir_png_truncado()
+        logs = []
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value=self._texto()
+        ) as mock_ocr:
+            repair.reparar_csv(csv_path, self.tmp, on_log=logs.append)
+        self.assertEqual(mock_ocr.call_count, 1)
+        salida = self._leer(csv_path)
+        self.assertEqual(salida[0]["titular"], "")
+        self.assertEqual(salida[0]["CBU"], self.cbu)
+        self.assertEqual(salida[0]["CUIT"], self.cuit)
+        self.assertEqual(salida[0]["banco"], "Galicia")
+        self.assertEqual(salida[1]["titular"], "Ficticio Nuevo")
+        self.assertFalse(any("error al releer el nombre" in m for m in logs))
+        self.assertEqual(sum("rota.png" in m for m in logs), 1)
+
+    def test_stop_event_corta_el_lote(self):
+        filas = [
+            self._fila(imagen="uno.png", titular="Ficticio Original"),
+            self._fila(imagen="dos.png", titular="Ficticio Original"),
+        ]
+        csv_path = self._csv(filas)
+        evento = threading.Event()
+        logs = []
+
+        def fake(img):
+            evento.set()
+            return self._texto()
+
+        with mock.patch.object(extractor, "ocr_tesseract_pil", side_effect=fake) as mock_ocr:
+            repair.reparar_csv(csv_path, self.tmp, on_log=logs.append, stop_event=evento)
+        self.assertEqual(mock_ocr.call_count, 1)
+        salida = self._leer(csv_path)
+        self.assertEqual(salida[0]["titular"], "Ficticio Nuevo")
+        self.assertEqual(salida[1]["titular"], "Ficticio Original")
+        self.assertTrue(any("detenido" in m for m in logs))
+
+    def test_progreso_cada_50_imagenes_y_escritura_final(self):
+        filas = [
+            self._fila(imagen=f"img_{i}.png", titular=f"Ficticio Original {i}")
+            for i in range(50)
+        ]
+        csv_path = self._csv(filas)
+        logs = []
+        with mock.patch.object(
+            extractor, "ocr_tesseract_pil", return_value=self._texto()
+        ):
+            repair.reparar_csv(csv_path, self.tmp, on_log=logs.append)
+        salida = self._leer(csv_path)
+        self.assertEqual(len(salida), 50)
+        self.assertTrue(all(r["titular"] == "Ficticio Nuevo" for r in salida))
+        progreso = [
+            m for m in logs if m.startswith("[Reparación]") and "progreso" in m
+        ]
+        self.assertTrue(progreso)
+        self.assertFalse(any("\u2014" in m for m in progreso))
 
 
 if __name__ == "__main__":
