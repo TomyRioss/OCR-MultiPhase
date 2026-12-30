@@ -10,12 +10,13 @@ Mapa de funcionalidades existentes en la consola y en la web de OCR-MultiPhase.
 | SUBIR CARPETA | "/" > Botón "subir archivo ▾" > Opción "Carpeta (upload)" |
 | VER CSV | "/" > Botón "Ver CSV" |
 | DESCARGAR EXCEL | "/" > Botón "↓ Descargar Excel" |
+| DESCARGAR CSV | "/" > Botón "↓ Descargar CSV" |
 | REINICIAR PROCESO | "/" > Botón "↺" (title "Reiniciar terminal y resultados") |
 | DETENER PROCESO | "/" > Botón "detener" |
 | VER HISTORIAL | "/" > Menú "HISTORIAL" |
 | VER ARCHIVO DEL HISTORIAL | "/" > Menú "HISTORIAL" > Botón "📄 Ver" |
-| DESCARGAR ARCHIVO DEL HISTORIAL | "/" > Menú "HISTORIAL" > Botón "↓ Descargar" |
-| VERIFICAR CSV EN WEB | "/" > Menú "CHECK" > "Seleccionar CSV" > Botón "Analizar" |
+| DESCARGAR ARCHIVO DEL HISTORIAL | "/" > Menú "HISTORIAL" > Botón "↓ Excel" o "↓ CSV" |
+| VERIFICAR CSV EN WEB | "/" > Menú "CHECK" > "Seleccionar CSV" > Botón "Analizar" (acepta CSV con o sin BOM, los que guarda Excel) |
 | DESCARGAR ARCHIVO RECIENTE | Sidebar > "Ultimos archivos" > enlace "↓" |
 | EXTRAER DATOS (RAPIDO) | `python extract.py --carpeta ./imagenes` (opcional `--workers N`) |
 | EXTRAER CON EXTRACTOR BASE | `python extractor_transferencias.py --carpeta ./imagenes` (opcional `--workers N`) |

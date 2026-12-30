@@ -428,19 +428,25 @@ def check_csv():
 
 @app.get("/csv/<engine>")
 def csv_download(engine):
+    formato = request.args.get("formato", "xlsx")
+    if formato not in ("xlsx", "csv"):
+        return "Formato no soportado", 400
     p = OUT_DIR / f"{engine}.csv"
     if not p.exists():
         return "CSV no encontrado", 404
     fecha = request.args.get("fecha", "")
+    base = engine
     if fecha:
         # "2026-06-28 20:26:00" → "Extraccion 28-6 20:26"
         try:
             dt = datetime.datetime.strptime(fecha, "%Y-%m-%d %H:%M:%S")
-            name = f"Extraccion {dt.day}-{dt.month} {dt.strftime('%H:%M')}.xlsx"
+            base = f"Extraccion {dt.day}-{dt.month} {dt.strftime('%H:%M')}"
         except Exception:
-            name = f"{engine}.xlsx"
-    else:
-        name = f"{engine}.xlsx"
+            base = engine
+    name = f"{base}.{formato}"
+
+    if formato == "csv":
+        return send_file(p, as_attachment=True, download_name=name, mimetype="text/csv")
 
     import pandas as pd
     import io

@@ -14,7 +14,7 @@ CAMPOS = ["titular", "banco", "CBU", "CUIT"]
 
 def analizar_csv(ruta):
     ruta = Path(ruta)
-    with open(ruta, encoding="utf-8", newline="") as f:
+    with open(ruta, encoding="utf-8-sig", newline="") as f:
         filas = list(csv.DictReader(f))
 
     total = len(filas)
