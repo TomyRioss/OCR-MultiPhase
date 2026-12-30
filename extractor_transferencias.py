@@ -44,6 +44,14 @@ from bancos_cbu import banco_por_cbu, es_cvu, billetera_por_cvu
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 DEFAULT_WORKERS = 6
 
+# Etiqueta CUIT tolerante a confusiones OCR (UIT, Curt, Cult, CUI...).
+# Exige siempre el número completo 2-8-1 después de la etiqueta.
+CUIT_ETIQUETA_RE = re.compile(
+    r'\b(?:CUIT|CUIL|CURT|CULT|CUI|UIT)(?:\s*/\s*CUIL)?\s*[:\-]?\s*'
+    r'(\d{2})\s*[-\u2013]\s*(\d{8})\s*[-\u2013]\s*([\dO])',
+    re.IGNORECASE,
+)
+
 BANCOS_CONOCIDOS = [
     "Nación", "Galicia", "Santander", "BBVA", "Macro", "HSBC", "Citibank",
     "Provincia BA", "Provincia", "Patagonia", "Supervielle", "Comafi",
@@ -96,6 +104,15 @@ def _limpiar_titular(raw: str) -> str:
     return " ".join(w.capitalize() for w in palabras)
 
 
+def _tiene_palabra_corrupta(texto: str) -> bool:
+    """True si un token mezcla 3+ letras seguidas con dígitos/símbolos (nombre OCR parcial)."""
+    for token in texto.split():
+        if (re.search(r"[a-zA-ZáéíóúüÁÉÍÓÚÜñÑ]{3,}", token)
+                and re.search(r"[^a-zA-ZáéíóúüÁÉÍÓÚÜñÑ,'\-]", token)):
+            return True
+    return False
+
+
 def _norm(s: str) -> str:
     return unicodedata.normalize("NFD", s).encode("ascii", "ignore").decode().lower()
 
@@ -114,16 +131,166 @@ def _sin_ruido_logo(linea):
     return " ".join(palabras)
 
 
+def _es_linea_pregunta(linea: str) -> bool:
+    return bool(re.search(r'quer\w*\s+transferir\s+a\b', _norm(linea)))
+
+
+def _es_texto_aviso(linea: str) -> bool:
+    norm = _norm(linea)
+    return ("no esta en tus contactos" in norm
+            or "no es a quien busco" in norm
+            or "si el nombre no es" in norm
+            or "no sigas" in norm)
+
+
+def _es_pantalla_pregunta(lineas: list[str]) -> bool:
+    return any(_es_linea_pregunta(l) for l in lineas)
+
+
+def _es_pantalla_confirmacion(lineas: list[str]) -> bool:
+    return _es_pantalla_pregunta(lineas) or any(_es_texto_aviso(l) for l in lineas)
+
+
+def _titular_por_pregunta(lineas: list[str]) -> str:
+    """Lee el titular desde la pregunta "¿Le querés transferir a ...?" hasta el "?" de cierre o la línea CUIT."""
+    inicio = -1
+    resto = ""
+    for i, linea in enumerate(lineas):
+        if _es_linea_pregunta(linea):
+            m = re.search(r'transferir\s+a\b', linea, re.IGNORECASE)
+            inicio = i
+            resto = linea[m.end():].strip() if m else ""
+            break
+    if inicio < 0:
+        return ""
+
+    def _resultado(partes: list[str]) -> str:
+        if _tiene_palabra_corrupta(" ".join(partes)):
+            return ""
+        crudo = re.sub(r"[^a-zA-ZáéíóúüÁÉÍÓÚÜñÑ'\-,\s]", " ", " ".join(partes))
+        titular = _limpiar_titular(crudo)
+        return titular if len(titular.split()) >= 2 else ""
+
+    partes: list[str] = []
+    lineas_nombre = 0
+    if resto:
+        if "?" in resto:
+            partes.append(resto.split("?", 1)[0])
+            return _resultado(partes)
+        if re.search(r"[a-zA-ZáéíóúüÁÉÍÓÚÜñÑ]", resto):
+            partes.append(resto)
+            lineas_nombre = 1
+
+    for j in range(inicio + 1, len(lineas)):
+        sig = lineas[j]
+        if CUIT_ETIQUETA_RE.search(sig):
+            return _resultado(partes)
+        norm_sig = _norm(sig)
+        if ("no es a quien busco" in norm_sig or "si el nombre no es" in norm_sig
+                or "no sigas" in norm_sig
+                or re.match(r'^(banco|alias|cb[uv])\b', _norm(_solo_letras(sig)))):
+            return ""
+        if lineas_nombre >= 4:
+            return ""
+        if "?" in sig:
+            partes.append(sig.split("?", 1)[0])
+            return _resultado(partes)
+        partes.append(sig)
+        lineas_nombre += 1
+    return ""
+
+
+def _limpiar_valor_banco(raw: str) -> str:
+    """Quita íconos/ruido OCR al inicio de la fila 'Banco <valor>'."""
+    valor = _solo_letras(raw)
+    palabras = valor.split()
+    while palabras and (
+        len(palabras[0]) <= 2
+        or (len(palabras[0]) <= 3 and len(set(palabras[0].lower())) == 1)
+    ):
+        palabras.pop(0)
+    return " ".join(palabras)
+
+
+def _es_badge_cvu_cbu(valor: str) -> bool:
+    clave = re.sub(r'(.)\1+', r'\1', _norm(valor).strip())
+    return clave in ("cvu", "cbu")
+
+
+def _es_texto_app(linea: str) -> bool:
+    return _norm(linea).strip() in {
+        "nueva transferencia", "verifica los datos", "guardar cuenta",
+        "titular de la cuenta", "transferencia", "transferir", "cuenta", "datos",
+    }
+
+
 def _banco_por_layout(lineas: list[str]) -> str:
     """"Nueva Transferencia": badge entre la línea CUIT y "Alias". "Verificá los datos": línea bajo "Banco"."""
+    # Fila "Banco <valor>" en la misma línea (también en la pantalla de pregunta).
+    for i, linea in enumerate(lineas):
+        m = re.match(r'^banco\b(.*)$', _solo_letras(linea), re.IGNORECASE)
+        if not m:
+            continue
+        resto = m.group(1).strip()
+        if resto:
+            valor = _limpiar_valor_banco(resto)
+            if not valor or _es_badge_cvu_cbu(valor):
+                return ""
+            if _es_texto_aviso(valor) or _es_texto_app(valor) or re.search(r'\d{3,}', valor):
+                continue
+            return valor
+        if i + 1 < len(lineas):
+            sig = lineas[i + 1]
+            valor = _limpiar_valor_banco(sig)
+            # badge genérico "CVU"/"CBU", aviso de la app o ruido OCR no es una entidad
+            if (len(valor) >= 3 and not _es_badge_cvu_cbu(valor)
+                    and not _es_texto_aviso(sig) and not _es_texto_app(valor)
+                    and not re.search(r'\d{3,}', valor)):
+                return valor
+
+    # En la pantalla "¿Le querés transferir a ...?" la línea tras CUIT es un aviso, no el banco.
+    if _es_pantalla_confirmacion(lineas):
+        return ""
+
     for i, linea in enumerate(lineas[:-1]):
         sig = lineas[i + 1]
-        if re.match(r'^\s*Banco\s*$', linea, re.IGNORECASE) or (
-                re.search(r'CUIT\s*:', linea, re.IGNORECASE) and not re.search(r'\bAlias\b', sig, re.IGNORECASE)):
-            valor = _solo_letras(sig)
-            # badge genérico "CVU" o ruido OCR no es un nombre de entidad
-            if len(valor) >= 3 and _norm(valor) not in ("cvu", "cbu") and not re.search(r'\d{3,}', valor):
+        if (CUIT_ETIQUETA_RE.search(linea)
+                and not re.search(r'\bAlias\b', sig, re.IGNORECASE)):
+            if _es_texto_aviso(sig) or _es_texto_app(_solo_letras(sig)):
+                continue
+            valor = _limpiar_valor_banco(sig)
+            if (len(valor) >= 3 and not _es_badge_cvu_cbu(valor)
+                    and not re.search(r'\d{3,}', valor)):
                 return valor
+    return ""
+
+
+def _titular_antes_de_cuit(lineas: list[str]) -> str:
+    """Titular en la línea previa al CUIT de un recorte sin la etiqueta "Titular"."""
+    app_textos = {
+        "nueva transferencia", "verifica los datos", "guardar cuenta",
+        "titular de la cuenta", "no es a quien busco", "transferencia",
+        "transferir", "cuenta", "datos",
+    }
+    for i in range(1, len(lineas)):
+        if not CUIT_ETIQUETA_RE.search(lineas[i]):
+            continue
+        previa = re.sub(r'^(?:o[\s,]+)+', '', _solo_letras(lineas[i - 1])).strip()
+        if previa.endswith("?"):
+            return ""
+        if _tiene_palabra_corrupta(previa):
+            return ""
+        limpio = _limpiar_titular(previa)
+        if not _es_nombre(limpio):
+            return ""
+        clave = _norm(limpio)
+        if clave in app_textos:
+            return ""
+        entidades = {_norm(b) for b in BANCOS_CONOCIDOS}
+        sin_banco = re.sub(r'^(?:banco|billetera)\s+', '', clave)
+        if clave in entidades or sin_banco in entidades:
+            return ""
+        return limpio
     return ""
 
 
@@ -148,7 +315,7 @@ def extraer_datos(texto: str) -> dict:
             j = i + 1
             while j < len(lineas):
                 sig = lineas[j]
-                if re.match(r'CUIT(?:\s*/\s*CUIL)?\s*[:\-]?', sig, re.IGNORECASE):
+                if CUIT_ETIQUETA_RE.search(sig):
                     break
                 if re.search(r'\d{10,}', sig):   # número largo = CBU/alias → stop
                     break
@@ -160,15 +327,22 @@ def extraer_datos(texto: str) -> dict:
             titular = _limpiar_titular(" ".join(partes))
             break
 
-    # Recorte sin etiqueta "Titular": nombre justo antes de "CUIT/CUIL".
     if not titular:
+        titular = _titular_por_pregunta(lineas)
+    pregunta_transferir = _es_pantalla_confirmacion(lineas)
+
+    # Recorte sin etiqueta "Titular": nombre justo antes de "CUIT/CUIL".
+    if not titular and not pregunta_transferir:
         for i, linea in enumerate(lineas):
             if re.match(r'^\s*CUIT\s*/\s*CUIL\s*$', linea, re.IGNORECASE) and i > 0 and _es_nombre(_sin_ruido_logo(lineas[i - 1])):
                 titular = _limpiar_titular(_sin_ruido_logo(lineas[i - 1]))
                 break
 
+    if not titular and not pregunta_transferir:
+        titular = _titular_antes_de_cuit(lineas)
+
     # Fallback: primera línea post "Nueva Transferencia" que parece nombre propio
-    if not titular:
+    if not titular and not pregunta_transferir:
         for i, linea in enumerate(lineas):
             if "TRANSFERENCIA" in linea.upper():
                 for j in range(i + 1, min(i + 5, len(lineas))):
@@ -180,7 +354,7 @@ def extraer_datos(texto: str) -> dict:
     # ── CUIT ─────────────────────────────────────────────────────────────────
     # Exactamente XX-XXXXXXXX-X (2-8-1 dígitos). Corregir O→0 en dígito final.
     cuit = ""
-    m = re.search(r'CUIT(?:\s*/\s*CUIL)?\s*[:\-]?\s*(\d{2})\s*[-–]\s*(\d{8})\s*[-–]\s*([\dO])', texto, re.IGNORECASE)
+    m = CUIT_ETIQUETA_RE.search(texto)
     if m:
         cuit = f"{m.group(1)}-{m.group(2)}-{m.group(3).replace('O', '0')}"
 
@@ -208,8 +382,17 @@ def extraer_datos(texto: str) -> dict:
     # Buscar en TODAS las líneas (no solo tras CUIT) porque el layout varía.
     # Limpiar íconos OCR del inicio antes de comparar.
     banco = ""
+    saltar_alias = False
     for linea in lineas:
         limpia = _norm(_solo_letras(linea))
+        if saltar_alias:
+            saltar_alias = False
+            continue
+        if re.match(r'^alias\b', limpia):
+            saltar_alias = limpia == "alias"
+            continue
+        if re.fullmatch(r'[a-z0-9_-]+\.[a-z0-9._-]+', limpia):
+            continue
         for b in BANCOS_CONOCIDOS:
             if _norm(b) in limpia:
                 banco = b
