@@ -187,5 +187,59 @@ class TestWebSubidaPartes(unittest.TestCase):
             context.close()
 
 
+    def test_pdf_grande_se_filtra(self):
+        context = self.browser.new_context(viewport={"width": 1280, "height": 900})
+        context.add_init_script("window.OCR_CHUNK_BYTES = 16384;")
+        page = context.new_page()
+        page.set_default_timeout(20000)
+        page_errors = []
+        chunk_urls = []
+
+        def _on_request(req):
+            if "/upload-chunk" in req.url:
+                chunk_urls.append(req.url)
+
+        page.on("request", _on_request)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        try:
+            page.goto(self.url, wait_until="load")
+            page.wait_for_function(
+                "() => !!document.querySelector('[x-data]')?._x_dataStack",
+                timeout=15000,
+            )
+
+            if page.locator(".model-sel-btn").count() > 0:
+                page.locator(".model-sel-btn").click()
+                page.locator(".model-drop-item", has_text="Tesseract").click()
+            engine = page.evaluate(
+                "() => Alpine.$data(document.querySelector('[x-data]')).currentEngine"
+            )
+            self.assertEqual(engine, "tesseract")
+
+            pdf_path = self.tmp / "documento_ficticio.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n" + b"x" * 30000 + b"\n%%EOF")
+            img_paths = [self.tmp / "entrada_ficticia" / n for n in NOMBRES]
+            page.set_input_files("#file-zip", [str(p) for p in img_paths] + [str(pdf_path)])
+
+            expect(page.locator("#log .term-ok").filter(has_text=re.compile(r"Listo.*tesseract"))).to_be_visible(
+                timeout=55000
+            )
+            expect(page.locator(".status-pill")).to_have_text("listo")
+
+            log_text = page.locator("#log").inner_text()
+            self.assertNotIn("error al subir", log_text)
+            self.assertTrue(chunk_urls, "no se registraron POST a /upload-chunk")
+            pdf_chunks = [u for u in chunk_urls if ".pdf" in u.lower()]
+            self.assertEqual(pdf_chunks, [], f"POST a /upload-chunk con el pdf: {pdf_chunks}")
+            self.assertEqual(page_errors, [])
+
+            full_path = self.tmp / "benchmark_results" / "tesseract_full.csv"
+            self.assertTrue(full_path.exists(), "no se generó tesseract_full.csv")
+            _, full_rows = _leer_csv(full_path)
+            self.assertEqual({r["imagen"] for r in full_rows}, set(NOMBRES))
+        finally:
+            context.close()
+
+
 if __name__ == "__main__":
     unittest.main()
