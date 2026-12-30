@@ -11,10 +11,24 @@ USO:
 
 import csv
 import argparse
+import re
+import unicodedata
 from pathlib import Path
 from PIL import Image
 
-from extractor_transferencias import extraer_datos
+from bancos_cbu import banco_por_cbu, cbu_valido, cuit_valido, es_cvu
+from extractor_transferencias import (
+    BANCOS_CONOCIDOS,
+    extraer_datos,
+    es_imagen_apaisada,
+    variantes_apaisadas,
+    ocr_tesseract_pil,
+    cbu_numero_leido,
+    es_titular_banco,
+    titular_pregunta_incompleto,
+    titular_releido_mejor,
+    releer_titular_pregunta_vertical,
+)
 
 CAMPOS_REPARAR = [
     ("CBU",   "tesseract"),
@@ -48,6 +62,272 @@ def _ocr_banco_crop(img: Image.Image, debug_path: Path = None) -> str:
     if debug_path:
         prepr.save(str(debug_path))
     return pytesseract.image_to_string(prepr, lang="spa+eng", config="--psm 6 --oem 1")
+
+
+def _fondo_casi_blanco(img: Image.Image) -> bool:
+    import numpy as np
+    arr = np.array(img.convert("L"))
+    if arr.size == 0:
+        return False
+    borde = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
+    return float(np.median(borde)) >= 235.0
+
+
+def _recortar_franja_izquierda(img: Image.Image, fraccion: float = 0.12) -> Image.Image:
+    w, h = img.size
+    return img.crop((int(w * fraccion), 0, w, h))
+
+
+def _clave_titulo(texto: str) -> str:
+    norm = unicodedata.normalize("NFD", texto).encode("ascii", "ignore").decode().lower()
+    return " ".join(norm.split())
+
+
+def _titular_util(texto: str) -> bool:
+    return bool(texto and texto.strip() and not es_titular_banco(texto))
+
+
+def _cbu_candidato(texto: str, datos: dict) -> str:
+    numero = cbu_numero_leido(texto)
+    if numero and cbu_valido(numero):
+        return "N/A" if numero.startswith("000") else numero
+    candidato = (datos.get("CBU") or "").strip()
+    if candidato and candidato != "N/A" and cbu_valido(candidato):
+        return "N/A" if candidato.startswith("000") else candidato
+    return ""
+
+
+def _titular_sospechoso(texto: str) -> bool:
+    if not texto:
+        return False
+    for palabra in texto.replace(",", " ").split():
+        if len(palabra) >= 13 and palabra.isalpha():
+            return True
+    return False
+
+
+def _calidad_titulo(texto: str) -> int:
+    palabras = [p for p in texto.replace(",", " ").split() if p]
+    buenas = sum(
+        1 for p in palabras
+        if 2 <= len(p) <= 12 and re.fullmatch(r"[A-Za-zÁÉÍÓÚÜáéíóúüÑñ'\-]+", p)
+    )
+    largas = sum(1 for p in palabras if len(p) > 12)
+    return buenas - 2 * largas
+
+
+def _normalizar_banco(texto: str) -> str:
+    norm = unicodedata.normalize("NFD", texto or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r'[^a-z0-9]+', ' ', norm).strip()
+
+
+def _banco_conocido(texto: str) -> str:
+    norm = _normalizar_banco(texto)
+    if not norm:
+        return ""
+    for banco in BANCOS_CONOCIDOS:
+        if norm == _normalizar_banco(banco):
+            return banco
+    if re.search(r'\bnacion\b', norm):
+        return "Nación"
+    for banco in BANCOS_CONOCIDOS:
+        clave = _normalizar_banco(banco)
+        if len(clave) >= 4 and re.search(rf'\b{re.escape(clave)}\b', norm):
+            return banco
+    return ""
+
+
+def _limpiar_banco_reparado(texto: str, cbu: str) -> str:
+    texto = (texto or "").strip()
+    if not texto:
+        return ""
+    conocido = _banco_conocido(texto)
+    if conocido:
+        return conocido
+    if cbu and cbu_valido(cbu):
+        return texto
+    if re.search(r'[^A-Za-zÁÉÍÓÚÜáéíóúüÑñ .]', texto):
+        return ""
+    return texto if re.search(r'[A-Za-zÁÉÍÓÚÜáéíóúüÑñ]{3,}', texto) else ""
+
+
+def _borde_derecho_circulo(img: Image.Image):
+    import numpy as np
+    import cv2
+    arr = np.array(img.convert("RGB"))
+    if arr.size == 0:
+        return None
+    alto, ancho = arr.shape[:2]
+    tercio = arr[:, :max(1, ancho // 3)]
+    hsv = cv2.cvtColor(tercio, cv2.COLOR_RGB2HSV)
+    mascara = ((hsv[:, :, 0] >= 90) & (hsv[:, :, 0] <= 115) & (hsv[:, :, 1] > 120))
+    if int(mascara.sum()) < 50:
+        return None
+    xs = np.where(mascara)[1]
+    if xs.size == 0:
+        return None
+    return int(xs.max())
+
+
+def _recortar_sin_circulo(img: Image.Image):
+    borde = _borde_derecho_circulo(img)
+    if borde is None:
+        return None
+    margen = max(2, int(img.width * 0.01))
+    izquierda = min(img.width - 1, borde + margen)
+    if izquierda <= 0:
+        return None
+    recorte = img.crop((izquierda, 0, img.width, img.height))
+    if recorte.width < 2:
+        return None
+    return recorte
+
+
+def _reparar_apaisada(img: Image.Image, fila: dict) -> dict:
+    es_recorte = _fondo_casi_blanco(img)
+    es_foto = not es_recorte
+
+    cbu_original = (fila.get("CBU") or "").strip()
+    cbu_es_na = cbu_original == "N/A"
+    cbu_actual = cbu_original
+    if not cbu_es_na and cbu_actual and not cbu_valido(cbu_actual):
+        cbu_actual = ""
+
+    cuit_original = (fila.get("CUIT") or "").strip()
+    cuit_actual = cuit_original
+    banco_actual = (fila.get("banco") or "").strip()
+
+    titular_original = (fila.get("titular") or "").strip()
+    titular_necesita = (not titular_original) or es_titular_banco(titular_original)
+    titular_sospechoso = es_foto and _titular_sospechoso(titular_original)
+    votar_titular = titular_necesita or titular_sospechoso
+    titular_actual = "" if votar_titular else titular_original
+    titulos: dict = {}
+    orden = 0
+
+    def agregar_titulo(texto: str, es_franja: bool, sin_circulo: bool):
+        nonlocal orden
+        if not _titular_util(texto):
+            return
+        clave = _clave_titulo(texto)
+        if not clave:
+            return
+        peso = 2 if sin_circulo else 1
+        if clave not in titulos:
+            titulos[clave] = {
+                "texto": texto, "n": 0, "cropped": False,
+                "sin_circulo": False, "calidad": _calidad_titulo(texto), "orden": orden,
+            }
+            orden += 1
+        titulos[clave]["n"] += peso
+        if es_franja:
+            titulos[clave]["cropped"] = True
+        if sin_circulo:
+            titulos[clave]["sin_circulo"] = True
+
+    def aplicar_lectura(texto: str, es_franja: bool, sin_circulo: bool):
+        nonlocal cbu_actual, cbu_es_na, cuit_actual, banco_actual
+        datos = extraer_datos(texto)
+        if not cbu_es_na:
+            candidato = _cbu_candidato(texto, datos)
+            if candidato:
+                if candidato == "N/A":
+                    if not (cbu_actual and cbu_valido(cbu_actual) and not es_cvu(cbu_actual)):
+                        cbu_es_na = True
+                        cbu_actual = "N/A"
+                elif not (cbu_actual and cbu_valido(cbu_actual)):
+                    cbu_actual = candidato
+        if not (cuit_actual and cuit_valido(cuit_actual)):
+            candidato = (datos.get("CUIT") or "").strip()
+            if candidato and cuit_valido(candidato):
+                cuit_actual = candidato
+        candidato_banco = (datos.get("banco") or "").strip()
+        if candidato_banco:
+            if not _banco_conocido(banco_actual):
+                if _banco_conocido(candidato_banco) or not banco_actual:
+                    banco_actual = candidato_banco
+        if votar_titular:
+            agregar_titulo(datos.get("titular") or "", es_franja, sin_circulo)
+
+    def estado_bien() -> bool:
+        cbu_ok = cbu_es_na or bool(cbu_actual and cbu_valido(cbu_actual))
+        cuit_ok = bool(cuit_actual and cuit_valido(cuit_actual))
+        banco_ok = bool(banco_actual)
+        if not (cbu_ok and cuit_ok and banco_ok):
+            return False
+        if votar_titular:
+            if not titulos:
+                return False
+            if es_recorte and not any(v["cropped"] for v in titulos.values()):
+                return False
+        return True
+
+    recorte_circulo = None
+    if es_foto and votar_titular:
+        try:
+            recorte_circulo = _recortar_sin_circulo(img)
+        except Exception:
+            recorte_circulo = None
+
+    lecturas = 0
+    minimo_lecturas = 3 if (es_foto and votar_titular) else 0
+    circulo_leido = False
+    for variante in variantes_apaisadas(img):
+        texto_var = ocr_tesseract_pil(variante)
+        aplicar_lectura(texto_var, False, False)
+        lecturas += 1
+        if recorte_circulo is not None and not circulo_leido:
+            texto_circulo = ocr_tesseract_pil(recorte_circulo)
+            aplicar_lectura(texto_circulo, False, True)
+            lecturas += 1
+            circulo_leido = True
+        if es_recorte and votar_titular:
+            sin_franja = _recortar_franja_izquierda(variante)
+            texto_franja = ocr_tesseract_pil(sin_franja)
+            aplicar_lectura(texto_franja, True, False)
+            lecturas += 1
+        if estado_bien() and lecturas >= minimo_lecturas:
+            break
+
+    if votar_titular and titulos:
+        mejor = sorted(
+            titulos.values(),
+            key=lambda v: (
+                -v["n"],
+                -v["calidad"],
+                not v["sin_circulo"],
+                not v["cropped"],
+                v["orden"],
+            ),
+        )[0]
+        titular_actual = mejor["texto"]
+    elif votar_titular:
+        titular_actual = "" if es_titular_banco(titular_original) else titular_original
+
+    if cbu_es_na:
+        fila["CBU"] = "N/A"
+        cbu_final = "N/A"
+    elif cbu_actual and cbu_valido(cbu_actual):
+        fila["CBU"] = cbu_actual
+        cbu_final = cbu_actual
+    else:
+        fila["CBU"] = ""
+        cbu_final = ""
+
+    if cuit_actual and cuit_valido(cuit_actual):
+        fila["CUIT"] = cuit_actual
+    elif not cuit_original:
+        fila["CUIT"] = ""
+    else:
+        fila["CUIT"] = cuit_original
+
+    banco_cbu = banco_por_cbu(cbu_final) if cbu_final and cbu_final != "N/A" else ""
+    if banco_cbu:
+        fila["banco"] = banco_cbu
+    else:
+        fila["banco"] = _limpiar_banco_reparado(banco_actual, cbu_final)
+    fila["titular"] = titular_actual
+    return fila
 
 
 def _ocr_con_motor(img, motor: str, debug_path: Path = None) -> str:
@@ -84,7 +364,42 @@ def reparar_csv(csv_path: Path, carpeta_imagenes: Path, on_log=None, stop_event=
                 return True
         return False
 
-    incompletas = [i for i, fila in enumerate(filas) if _necesita_reparacion(fila)]
+    def _titular_falta_o_es_banco(fila):
+        titular = (fila.get("titular") or "").strip()
+        return (not titular) or es_titular_banco(titular)
+
+    def _tiene_valor_invalido(fila):
+        cbu = (fila.get("CBU") or "").strip()
+        if cbu and cbu != "N/A" and not cbu_valido(cbu):
+            return True
+        cuit = (fila.get("CUIT") or "").strip()
+        if cuit and not cuit_valido(cuit):
+            return True
+        return False
+
+    incompletas = []
+    for i, fila in enumerate(filas):
+        if _necesita_reparacion(fila):
+            incompletas.append(i)
+            continue
+        cbu_fila = (fila.get("CBU") or "").strip()
+        if cbu_fila != "N/A" and titular_pregunta_incompleto(fila.get("titular") or ""):
+            incompletas.append(i)
+            continue
+        if (_titular_falta_o_es_banco(fila)
+                or _tiene_valor_invalido(fila)
+                or _titular_sospechoso(fila.get("titular") or "")):
+            nombre = fila.get("imagen", "") or fila.get("name", "")
+            img_path = carpeta_imagenes / nombre
+            if not img_path.exists():
+                continue
+            try:
+                with Image.open(img_path) as img_check:
+                    es_apaisada_img = es_imagen_apaisada(img_check)
+            except Exception:
+                es_apaisada_img = False
+            if es_apaisada_img:
+                incompletas.append(i)
 
     if not incompletas:
         log("[Reparación] Sin campos vacíos. Nada que reparar.")
@@ -114,6 +429,44 @@ def reparar_csv(csv_path: Path, carpeta_imagenes: Path, on_log=None, stop_event=
             log(f"[{idx}/{len(incompletas)}] {nombre} — error al abrir imagen: {e}")
             continue
 
+        if es_imagen_apaisada(img):
+            antes = dict(fila)
+            try:
+                fila = _reparar_apaisada(img, fila)
+            except Exception as e:
+                log(f"[{idx}/{len(incompletas)}] {nombre}: error al reparar imagen: {e}")
+                img.close()
+                continue
+            cambiados = [
+                campo for campo in ("CBU", "CUIT", "banco", "titular")
+                if (fila.get(campo) or "").strip() != (antes.get(campo) or "").strip()
+            ]
+            recuperados += sum(1 for c in cambiados if (fila.get(c) or "").strip())
+            if cambiados:
+                log(f"[{idx}/{len(incompletas)}] {nombre} - apaisada: {', '.join(cambiados)}")
+            img.close()
+            filas[i] = fila
+            with open(csv_path, "w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(filas)
+            continue
+
+        if ((fila.get("CBU") or "").strip() != "N/A"
+                and img.height > img.width
+                and titular_pregunta_incompleto(fila.get("titular") or "")):
+            try:
+                datos_titular = releer_titular_pregunta_vertical(img)
+            except Exception as e:
+                datos_titular = None
+                log(f"[{idx}/{len(incompletas)}] {nombre}: titular error: {e}")
+            if datos_titular:
+                nuevo_titular = (datos_titular.get("titular") or "").strip()
+                if titular_releido_mejor(fila.get("titular") or "", nuevo_titular):
+                    fila["titular"] = nuevo_titular
+                    recuperados += 1
+                    log(f"[{idx}/{len(incompletas)}] {nombre}: titular ✓ {nuevo_titular}")
+
         for campo, motor in CAMPOS_REPARAR:
             if campo == "CBU" and fila.get("CBU") == "N/A":
                 continue
@@ -137,6 +490,7 @@ def reparar_csv(csv_path: Path, carpeta_imagenes: Path, on_log=None, stop_event=
             except Exception as e:
                 log(f"[{idx}/{len(incompletas)}] {nombre} — {campo} → {motor} error: {e}")
 
+        img.close()
         filas[i] = fila
 
         with open(csv_path, "w", encoding="utf-8", newline="") as f:

@@ -39,7 +39,7 @@ else:
     pytesseract.pytesseract.tesseract_cmd = shutil.which("tesseract") or "/opt/homebrew/bin/tesseract"
 from PIL import Image, ImageEnhance, ImageOps
 from tqdm import tqdm
-from bancos_cbu import banco_por_cbu, es_cvu, billetera_por_cvu
+from bancos_cbu import banco_por_cbu, es_cvu, billetera_por_cvu, cbu_valido, cuit_valido
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 DEFAULT_WORKERS = 6
@@ -47,15 +47,21 @@ DEFAULT_WORKERS = 6
 # Etiqueta CUIT tolerante a confusiones OCR (UIT, Curt, Cult, CUI...).
 # Exige siempre el número completo 2-8-1 después de la etiqueta.
 CUIT_ETIQUETA_RE = re.compile(
-    r'\b(?:CUIT|CUIL|CURT|CULT|CUI|UIT)(?:\s*/\s*CUIL)?\s*[:\-]?\s*'
+    r'\b(?:CUIT|CUIL|CURT|CULT|CUT|QUIT|CUI|UIT)(?:\s*/\s*CUIL)?\s*[:\-]?\s*'
     r'(\d{2})\s*[-\u2013]\s*(\d{8})\s*[-\u2013]\s*([\dO])',
+    re.IGNORECASE,
+)
+
+CBU_ETIQUETA_RE = re.compile(r'\bC[VB&]U\b', re.IGNORECASE)
+ETIQUETA_GENERICA_RE = re.compile(
+    r'\bC[VB&]U\s*/\s*C[VB&]U\b',
     re.IGNORECASE,
 )
 
 BANCOS_CONOCIDOS = [
     "Nación", "Galicia", "Santander", "BBVA", "Macro", "HSBC", "Citibank",
     "Provincia BA", "Provincia", "Patagonia", "Supervielle", "Comafi",
-    "Credicoop", "Industrial", "Brubank", "Mercado Pago", "Uala", "Ualá",
+    "Credicoop", "Industrial", "Brubank", "Mercado Pago", "PayMovil", "Uala", "Ualá",
     "NaranjaX", "Naranja X", "Nuevo Banco de Santa Fe", "Santa Fe",
     "Bind", "Wilobank", "Reba", "Lemon", "Personal Pay", "Modo", "Bapro",
     "Claro Pay", "YPF Virtual Wallet", "Bancor", "BPN", "ICBC",
@@ -89,12 +95,19 @@ def _solo_letras(linea: str) -> str:
     return re.sub(r'^[^a-zA-ZáéíóúÁÉÍÓÚñÑ]+', '', linea).strip()
 
 
+def _es_ruido_corto(s: str) -> bool:
+    """True si un titular de 4+ palabras solo tiene palabras de 1 a 3 letras."""
+    palabras = re.findall(r"[A-Za-zÁÉÍÓÚÜáéíóúüÑñ]+", s or "")
+    return len(palabras) >= 4 and all(len(w) <= 3 for w in palabras)
+
+
 def _es_nombre(s: str) -> bool:
     """True si la cadena parece un nombre propio: 2+ palabras, solo letras y coma/guion."""
     palabras = s.replace(",", " ").split()
     return (len(palabras) >= 2
             and all(re.match(r"[a-zA-ZáéíóúÁÉÍÓÚñÑ'\-]+$", w) for w in palabras)
-            and not re.search(r'\d', s))
+            and not re.search(r'\d', s)
+            and not _es_ruido_corto(s))
 
 
 def _limpiar_titular(raw: str) -> str:
@@ -102,6 +115,165 @@ def _limpiar_titular(raw: str) -> str:
     palabras = [w for w in raw.replace(",", " ").split()
                 if re.match(r"[a-zA-ZáéíóúÁÉÍÓÚñÑ'\-]{2,}$", w)]
     return " ".join(w.capitalize() for w in palabras)
+
+
+_LETRAS_TITULAR = r"A-Za-zÁÉÍÓÚÜáéíóúüÑñ"
+_PARTICULAS_TITULAR = {
+    "de", "del", "di", "da", "do", "dos", "la", "las", "le", "lo", "los",
+    "van", "von", "der", "san", "santa", "mc",
+}
+_NOMBRES_CORTOS_REALES = {"ana", "luz", "paz", "lis", "eva"}
+_REMBANCO = {
+    "aires", "argentina", "anonima", "anonimo", "sociedad", "china",
+    "nacion", "nacional", "buenos", "santa", "fe", "nuevo", "nueva",
+}
+
+
+def _estilo_titular(tokens: list[str]) -> str:
+    utiles = []
+    for token in tokens:
+        limpio = token.strip(",.;:")
+        if len(limpio) >= 2 and re.search(rf'[{_LETRAS_TITULAR}]', limpio):
+            utiles.append(limpio)
+    if not utiles:
+        return ""
+    mayus = sum(1 for t in utiles if t.isupper())
+    titulo = sum(
+        1 for t in utiles
+        if t[:1].isupper() and t[1:].islower()
+    )
+    if mayus >= max(1, len(utiles) // 2 + len(utiles) % 2) and mayus > titulo:
+        return "mayus"
+    if titulo >= max(1, len(utiles) // 2 + len(utiles) % 2) and titulo >= mayus:
+        return "titulo"
+    return ""
+
+
+def _coincide_estilo(token: str, estilo: str) -> bool:
+    if estilo == "mayus":
+        return token.isupper()
+    if estilo == "titulo":
+        return token[:1].isupper() and token[1:].islower()
+    return True
+
+
+def _quitar_ruido_titular(raw: str) -> str:
+    """Quita ruido del círculo de iniciales, símbolos pegados y sufijos espurios."""
+    s = (raw or "").strip()
+    letras = _LETRAS_TITULAR
+    while s:
+        prev = s
+        s = re.sub(rf'^[^{letras}0-9]+', '', s).strip()
+        s = re.sub(rf'^[{letras}]{{1,4}}\s*[\)\]\}}]\s*', '', s).strip()
+        m = re.match(rf'^([{letras}]{{1,2}})\s+(?=[_.\-\u2013\u2014|])', s)
+        if m:
+            if _norm(m.group(1)) not in _PARTICULAS_TITULAR:
+                s = s[m.end():].strip()
+                continue
+        if s == prev:
+            break
+    tokens = [
+        t for t in (re.sub(r'^[_.\-\u2013\u2014|]+', '', x) for x in s.split())
+        if t and re.search(rf'[{letras}0-9]', t)
+    ]
+    if _es_ruido_corto(" ".join(tokens)):
+        return ""
+    while len(tokens) >= 2:
+        actual = tokens[0]
+        limpio = actual.strip(",.;:")
+        if not re.fullmatch(rf'[{letras}]{{1,3}}', limpio):
+            break
+        norm_limpio = _norm(limpio)
+        if norm_limpio in _PARTICULAS_TITULAR or norm_limpio in _NOMBRES_CORTOS_REALES:
+            break
+        resto = tokens[1:]
+        adjunto = actual != limpio or bool(re.search(r'[\)\]\}\(|_\-–—]', actual))
+        simbolo_cerca = any(re.search(r'[\)\]\}|_–—]', t) for t in resto[:2])
+        iniciales = "".join(
+            w[0] for w in resto[:len(limpio)]
+            if w and re.match(rf'[{letras}]', w)
+        )
+        coinciden_iniciales = _norm(iniciales) == _norm(limpio)
+        estilo = _estilo_titular(resto)
+        no_coincide = bool(estilo) and not _coincide_estilo(limpio, estilo)
+        norm_mayus = _norm(limpio).upper()
+        ilegible = (
+            len(limpio) <= 3 and limpio.isupper()
+            and (not re.search(r'[AEIOU]', norm_mayus)
+                 or bool(re.search(r'[BCDFGHJKLMNÑPQRSTVWXZ]{2,}', norm_mayus)))
+        )
+        if (adjunto or simbolo_cerca or coinciden_iniciales or no_coincide
+                or ilegible):
+            tokens = resto
+            continue
+        break
+    if len(tokens) >= 2:
+        estilo = _estilo_titular(tokens[:-1]) or _estilo_titular(tokens)
+        while len(tokens) > 1 and estilo:
+            ultimo = tokens[-1].strip(",.;:")
+            if not (1 <= len(ultimo) <= 3):
+                break
+            if not re.fullmatch(rf'[{letras}]+', ultimo):
+                break
+            norm_ultimo = _norm(ultimo)
+            if norm_ultimo in _PARTICULAS_TITULAR or norm_ultimo in _NOMBRES_CORTOS_REALES:
+                break
+            ruido_por_estilo = not _coincide_estilo(ultimo, estilo)
+            ruido_corto = len(ultimo) <= 2 and len(tokens) >= 3 and not ultimo.isupper()
+            if not (ruido_por_estilo or ruido_corto):
+                break
+            tokens = tokens[:-1]
+    if _es_ruido_corto(" ".join(tokens)):
+        return ""
+    return " ".join(tokens)
+
+
+def _tokens_banco(linea: str) -> tuple[str, list[str]]:
+    limpia = _quitar_ruido_titular(_solo_letras(linea))
+    clave = _norm(limpia)
+    clave = re.sub(r'\bs\.?\s*a\.?\s*u?\.?\b', ' ', clave)
+    tokens = re.sub(r'[^a-z0-9]+', ' ', clave).split()
+    return limpia, tokens
+
+
+def _es_linea_banco(linea: str) -> bool:
+    """True solo si toda la línea es un banco/billetera o continuación de su nombre."""
+    limpia, tokens = _tokens_banco(linea)
+    clave = _norm(limpia).strip(" .,:")
+    if not clave:
+        return False
+    if re.search(r'\b(?:banco|billetera|bank)\b', clave):
+        return True
+    if re.fullmatch(r's\.?a\.?u?\.?', clave):
+        return True
+    if not tokens:
+        return True
+    empalabras = set(_REMBANCO)
+    for b in BANCOS_CONOCIDOS:
+        empalabras.update(_norm(b).split())
+    empalabras.update({"of", "and", "industrial", "commercial", "y", "provincia", "banco"})
+    juntos = " ".join(tokens)
+    entidades = {_norm(b) for b in BANCOS_CONOCIDOS}
+    if clave in entidades or juntos in entidades:
+        return True
+    borde = list(tokens)
+    quitados = False
+    while borde and len(borde[0]) <= 2 and borde[0] not in empalabras:
+        borde.pop(0)
+        quitados = True
+    while borde and len(borde[-1]) <= 2 and borde[-1] not in empalabras and borde[-1] != "of":
+        borde.pop()
+        quitados = True
+    if borde and all(t in empalabras for t in borde) and not (quitados and len(borde) < 2):
+        return True
+    if any(t in _REMBANCO for t in tokens):
+        if re.search(r'[^A-Za-zÁÉÍÓÚÜáéíóúüÑñ0-9 ,.\'-]', limpia):
+            return True
+    return False
+
+
+def es_titular_banco(titular: str) -> bool:
+    return _es_linea_banco(titular)
 
 
 def _tiene_palabra_corrupta(texto: str) -> bool:
@@ -265,8 +437,80 @@ def _banco_por_layout(lineas: list[str]) -> str:
     return ""
 
 
+def _es_linea_ruido_corta(linea: str) -> bool:
+    palabras = _quitar_ruido_titular(_solo_letras(linea)).split()
+    if len(palabras) != 1:
+        return False
+    palabra = palabras[0].strip(",.;:")
+    if not re.fullmatch(rf'[{_LETRAS_TITULAR}]{{1,3}}', palabra):
+        return False
+    norm = _norm(palabra)
+    return norm not in _PARTICULAS_TITULAR and norm not in _NOMBRES_CORTOS_REALES
+
+
+def _linea_plausible_nombre(linea: str, app_textos: set[str]) -> bool:
+    if not linea or linea.strip().endswith("?"):
+        return False
+    if re.match(r'^titular\b', _norm(linea)):
+        return False
+    if _es_linea_ruido_corta(linea):
+        return False
+    limpia = _solo_letras(linea)
+    if not limpia:
+        return False
+    if _es_linea_banco(linea) or _es_linea_banco(limpia):
+        return False
+    if CUIT_ETIQUETA_RE.search(linea) or CBU_ETIQUETA_RE.search(linea):
+        return False
+    if re.search(r'\balias\b', _norm(limpia)):
+        return False
+    if re.search(r'\d{3,}', linea):
+        return False
+    limpia_ruido = _quitar_ruido_titular(limpia)
+    if _tiene_palabra_corrupta(limpia_ruido):
+        return False
+    if any(not re.search(rf'[{_LETRAS_TITULAR}]', t) for t in limpia_ruido.split()):
+        return False
+    clave = _norm(_limpiar_titular(limpia_ruido))
+    if not clave or clave in app_textos:
+        return False
+    return True
+
+
+def _titular_arriba_de_cuit(lineas: list[str], idx_cuit: int, app_textos: set[str]) -> str:
+    i = idx_cuit - 1
+    while i >= 0 and (_es_linea_banco(lineas[i]) or _es_linea_ruido_corta(lineas[i])):
+        i -= 1
+    if i < 0:
+        return ""
+
+    linea_baja = lineas[i]
+    if linea_baja.strip().endswith("?"):
+        return ""
+    if not _linea_plausible_nombre(linea_baja, app_textos):
+        return ""
+
+    limpia_baja = _limpiar_titular(_quitar_ruido_titular(_solo_letras(linea_baja)))
+    if not limpia_baja:
+        return ""
+
+    if i - 1 >= 0 and _linea_plausible_nombre(lineas[i - 1], app_textos):
+        limpia_alta = _limpiar_titular(_quitar_ruido_titular(_solo_letras(lineas[i - 1])))
+        combinado = _limpiar_titular(f"{limpia_alta} {limpia_baja}")
+        if _es_nombre(combinado):
+            if _es_linea_banco(combinado):
+                return ""
+            return combinado
+
+    if _es_nombre(limpia_baja):
+        if _es_linea_banco(limpia_baja):
+            return ""
+        return limpia_baja
+    return ""
+
+
 def _titular_antes_de_cuit(lineas: list[str]) -> str:
-    """Titular en la línea previa al CUIT de un recorte sin la etiqueta "Titular"."""
+    """Titular en las líneas previas al CUIT de un recorte o foto sin etiqueta "Titular"."""
     app_textos = {
         "nueva transferencia", "verifica los datos", "guardar cuenta",
         "titular de la cuenta", "no es a quien busco", "transferencia",
@@ -275,22 +519,28 @@ def _titular_antes_de_cuit(lineas: list[str]) -> str:
     for i in range(1, len(lineas)):
         if not CUIT_ETIQUETA_RE.search(lineas[i]):
             continue
-        previa = re.sub(r'^(?:o[\s,]+)+', '', _solo_letras(lineas[i - 1])).strip()
-        if previa.endswith("?"):
-            return ""
-        if _tiene_palabra_corrupta(previa):
-            return ""
-        limpio = _limpiar_titular(previa)
-        if not _es_nombre(limpio):
-            return ""
-        clave = _norm(limpio)
-        if clave in app_textos:
-            return ""
-        entidades = {_norm(b) for b in BANCOS_CONOCIDOS}
-        sin_banco = re.sub(r'^(?:banco|billetera)\s+', '', clave)
-        if clave in entidades or sin_banco in entidades:
-            return ""
-        return limpio
+        titular = _titular_arriba_de_cuit(lineas, i, app_textos)
+        if titular:
+            return titular
+    return ""
+
+
+def cbu_numero_leido(texto: str) -> str:
+    """Devuelve el número de 22 dígitos leído (contiguo o unido en la línea CBU/CVU)."""
+    m = re.search(r'(?<!\d)(\d{22})(?!\d)', texto)
+    if m and cbu_valido(m.group(1)):
+        return m.group(1)
+    for linea in texto.splitlines():
+        if not CBU_ETIQUETA_RE.search(linea):
+            continue
+        grupos = re.findall(r'\d+', linea)
+        if len(grupos) < 2:
+            continue
+        juntos = "".join(grupos)
+        if len(juntos) == 22 and cbu_valido(juntos):
+            return juntos
+    if m:
+        return m.group(1)
     return ""
 
 
@@ -302,9 +552,20 @@ def extraer_datos(texto: str) -> dict:
     titular = ""
     # El OCR puede añadir ruido al rótulo por el logo que aparece a su lado.
     for i, linea in enumerate(lineas):
-        if re.match(r'^\s*TITULAR\b', linea, re.IGNORECASE) and i + 1 < len(lineas):
+        m = re.match(r'^\s*TITULAR\b(.*)$', linea, re.IGNORECASE)
+        if not m:
+            continue
+        resto = re.sub(r'^[\s:.\-]+', '', m.group(1)).strip()
+        if resto:
+            if _norm(resto).startswith("de la cuenta"):
+                continue
+            candidato = _sin_ruido_logo(resto)
+            if _es_nombre(candidato) and not _es_linea_banco(candidato):
+                titular = _limpiar_titular(candidato)
+            break
+        if i + 1 < len(lineas):
             candidato = _sin_ruido_logo(lineas[i + 1])
-            if _es_nombre(candidato):
+            if _es_nombre(candidato) and not _es_linea_banco(candidato):
                 titular = _limpiar_titular(candidato)
                 break
     for i, linea in enumerate(lineas):
@@ -334,12 +595,33 @@ def extraer_datos(texto: str) -> dict:
     # Recorte sin etiqueta "Titular": nombre justo antes de "CUIT/CUIL".
     if not titular and not pregunta_transferir:
         for i, linea in enumerate(lineas):
-            if re.match(r'^\s*CUIT\s*/\s*CUIL\s*$', linea, re.IGNORECASE) and i > 0 and _es_nombre(_sin_ruido_logo(lineas[i - 1])):
-                titular = _limpiar_titular(_sin_ruido_logo(lineas[i - 1]))
+            if re.match(r'^\s*CUIT\s*/\s*CUIL\s*$', linea, re.IGNORECASE) and i > 0:
+                previa = _sin_ruido_logo(lineas[i - 1])
+                if _es_nombre(previa) and not _es_linea_banco(previa):
+                    titular = _limpiar_titular(previa)
                 break
 
     if not titular and not pregunta_transferir:
         titular = _titular_antes_de_cuit(lineas)
+
+    if not titular and not pregunta_transferir and ETIQUETA_GENERICA_RE.search(texto):
+        app_textos = {
+            "nueva transferencia", "verifica los datos", "guardar cuenta",
+            "titular de la cuenta", "no es a quien busco", "transferencia",
+            "transferir", "cuenta", "datos",
+        }
+        bloque: list[str] = []
+        for linea in lineas:
+            if CUIT_ETIQUETA_RE.search(linea) or CBU_ETIQUETA_RE.search(linea):
+                break
+            if _es_linea_banco(linea):
+                break
+            if _linea_plausible_nombre(linea, app_textos):
+                bloque.append(_limpiar_titular(_quitar_ruido_titular(_solo_letras(linea))))
+        if bloque:
+            combinado = _limpiar_titular(" ".join(bloque[-2:]))
+            if _es_nombre(combinado) and not _es_linea_banco(combinado):
+                titular = combinado
 
     # Fallback: primera línea post "Nueva Transferencia" que parece nombre propio
     if not titular and not pregunta_transferir:
@@ -360,21 +642,22 @@ def extraer_datos(texto: str) -> dict:
 
     # ── TIPO DE CUENTA ───────────────────────────────────────────────────────
     tipo_cuenta = ""
-    etiqueta_generica = bool(re.search(r'\bCVU\s*/\s*CBU\b', texto, re.IGNORECASE))
-    if re.search(r'\bCVU\b', texto, re.IGNORECASE) and not etiqueta_generica:
+    etiqueta_generica = bool(ETIQUETA_GENERICA_RE.search(texto))
+    if etiqueta_generica:
+        tipo_cuenta = "CBU"
+    elif re.search(r'\bCVU\b', texto, re.IGNORECASE):
         tipo_cuenta = "CVU"
-    elif re.search(r'\bCBU\b', texto, re.IGNORECASE) or etiqueta_generica:
+    elif re.search(r'\bCBU\b', texto, re.IGNORECASE):
         tipo_cuenta = "CBU"
 
     # ── CBU ──────────────────────────────────────────────────────────────────
     # Exactamente 22 dígitos numéricos (ni 21 ni 23).
     cbu = ""
-    m = re.search(r'(?<!\d)(\d{22})(?!\d)', texto)
-    if m:
+    numero_cbu = cbu_numero_leido(texto)
+    if numero_cbu:
         # Regla BCRA: CVU empieza con 000, CBU no. Más fiable que la etiqueta leída por OCR.
-        tipo_cuenta = "CVU" if es_cvu(m.group(1)) else "CBU"
-    if m:
-        cbu = m.group(1) if tipo_cuenta != "CVU" else "N/A"
+        tipo_cuenta = "CVU" if es_cvu(numero_cbu) else "CBU"
+        cbu = "N/A" if tipo_cuenta == "CVU" else numero_cbu
     elif tipo_cuenta == "CVU":
         cbu = "N/A"
 
@@ -404,8 +687,11 @@ def extraer_datos(texto: str) -> dict:
         banco = _banco_por_layout(lineas)
     # El código de entidad (3 primeros dígitos de la CBU) es más fiable que el OCR del nombre.
     banco = banco_por_cbu(cbu) or banco
-    if not banco and m:
-        banco = billetera_por_cvu(m.group(1))
+    if not banco and numero_cbu:
+        banco = billetera_por_cvu(numero_cbu)
+
+    if titular and (_es_linea_banco(titular) or _es_ruido_corto(titular)):
+        titular = ""
 
     return {
         "titular": titular,
@@ -481,6 +767,127 @@ def opencv_preprocess_soft(pil_img) -> Image.Image:
     return Image.fromarray(gray)
 
 
+def es_imagen_apaisada(img) -> bool:
+    return img.width > 2 * img.height
+
+
+def variantes_apaisadas(img):
+    """Variantes compartidas para fotos/recortes apaisados (web, consola y reparación)."""
+    yield img
+    try:
+        from benchmark_ocr import opencv_preprocess as bench_opencv_preprocess
+        yield bench_opencv_preprocess(img)
+    except Exception:
+        pass
+    arr = np.array(img.convert("RGB"))
+    gris = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    for esc in (0.7, 1.5, 1, 2):
+        g = cv2.resize(gris, None, fx=esc, fy=esc, interpolation=cv2.INTER_CUBIC)
+        bg = cv2.GaussianBlur(cv2.dilate(g, np.ones((15, 15), np.uint8)), (0, 0), 25)
+        n = cv2.divide(g, bg, scale=255)
+        n = cv2.normalize(n, None, 0, 255, cv2.NORM_MINMAX)
+        yield Image.fromarray(n)
+
+
+def ocr_tesseract_pil(img) -> str:
+    return pytesseract.image_to_string(img, lang="spa+eng", config="--psm 6 --oem 1")
+
+
+_PARTICULAS_TITULAR_DUDOSO = _PARTICULAS_TITULAR | {"el"}
+
+
+def titular_pregunta_incompleto(titular: str) -> bool:
+    """True si el titular está vacío o es dudoso (2 palabras, primera de 1-2 letras no partícula)."""
+    palabras = [p for p in (titular or "").replace(",", " ").split() if p]
+    if not palabras:
+        return True
+    if len(palabras) != 2:
+        return False
+    primera = palabras[0].strip(".,;:")
+    if not re.fullmatch(rf'[{_LETRAS_TITULAR}]{{1,2}}', primera):
+        return False
+    return _norm(primera) not in _PARTICULAS_TITULAR_DUDOSO
+
+
+def _palabras_norm_titular(texto: str) -> list[str]:
+    norm = _norm(texto or "").replace(",", " ")
+    return [p for p in norm.split() if p]
+
+
+def _palabra_coincide_titular(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if len(a) < 5 or len(b) < 5 or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(1 for x, y in zip(a, b) if x != y) <= 1
+    corta, larga = (a, b) if len(a) < len(b) else (b, a)
+    i = j = diff = 0
+    while i < len(corta) and j < len(larga):
+        if corta[i] == larga[j]:
+            i += 1
+            j += 1
+        else:
+            diff += 1
+            j += 1
+            if diff > 1:
+                return False
+    return True
+
+
+def titular_releido_mejor(viejo: str, nuevo: str) -> bool:
+    viejo = (viejo or "").strip()
+    nuevo = (nuevo or "").strip()
+    if not nuevo:
+        return False
+    if not viejo:
+        return True
+    if titular_pregunta_incompleto(nuevo):
+        return False
+    palabras_viejo = _palabras_norm_titular(viejo)
+    palabras_nuevo = _palabras_norm_titular(nuevo)
+    if sorted(palabras_viejo) == sorted(palabras_nuevo) and palabras_viejo != palabras_nuevo:
+        return False
+    if palabras_viejo and not any(
+        _palabra_coincide_titular(palabras_viejo[-1], p) for p in palabras_nuevo
+    ):
+        return False
+    return True
+
+
+def releer_titular_pregunta_vertical(img) -> dict | None:
+    """Relee la zona del nombre (28%-50% alto, 2x LANCZOS) de una pantalla de pregunta vertical."""
+    try:
+        if not (img.height > img.width):
+            return None
+        ancho, alto = img.size
+        zona = img.crop((0, int(alto * 0.28), ancho, int(alto * 0.50)))
+        zona = zona.resize((zona.width * 2, zona.height * 2), Image.LANCZOS)
+        texto = ocr_tesseract_pil(zona)
+    except Exception:
+        return None
+    if not any(_es_linea_pregunta(l) for l in texto.splitlines()):
+        return None
+    datos = extraer_datos(texto)
+    titular = (datos.get("titular") or "").strip()
+    if len(titular.split()) < 2 or es_titular_banco(titular):
+        return None
+    return datos
+
+
+def _completar_titular_pregunta_vertical(img, datos: dict) -> dict:
+    if not datos or not titular_pregunta_incompleto(datos.get("titular") or ""):
+        return datos
+    nuevos = releer_titular_pregunta_vertical(img)
+    if not nuevos:
+        return datos
+    if not titular_releido_mejor(datos.get("titular") or "", nuevos.get("titular") or ""):
+        return datos
+    datos = dict(datos)
+    datos["titular"] = nuevos["titular"]
+    return datos
+
+
 def _score(datos: dict) -> int:
     """Cuenta campos no vacíos (CBU=N/A cuenta como lleno, es CVU válido)."""
     return sum(1 for k in ("titular", "banco", "CBU", "CUIT")
@@ -525,6 +932,17 @@ def _ocr_intentos(img_original) -> dict:
     mejor_datos: dict = {}
     mejor_score = -1
 
+    if es_imagen_apaisada(img_original):
+        for img_var in variantes_apaisadas(img_original):
+            texto_var = ocr_tesseract_pil(img_var)
+            datos_var = extraer_datos(texto_var)
+            s_var = _score(datos_var)
+            if s_var > mejor_score or (s_var == mejor_score and datos_var.get("banco") and not mejor_datos.get("banco")):
+                mejor_score = s_var
+                mejor_datos = datos_var
+            if mejor_score == 4:
+                return _completar_titular_pregunta_vertical(img_original, mejor_datos)
+
     # Intentos con preprocesamiento OpenCV (estándar + variantes para texto coloreado)
     for preprocess_fn in (opencv_preprocess, opencv_preprocess_colored, opencv_preprocess_white_on_color, opencv_preprocess_soft):
         img_cv = preprocess_fn(img_original)
@@ -535,7 +953,7 @@ def _ocr_intentos(img_original) -> dict:
             mejor_score = s_cv
             mejor_datos = datos_cv
         if mejor_score == 4:
-            return mejor_datos
+            return _completar_titular_pregunta_vertical(img_original, mejor_datos)
 
     gris_base = img_original.convert("L")
     es_dark = (sum(gris_base.getdata()) / (gris_base.width * gris_base.height)) < 128
@@ -567,7 +985,7 @@ def _ocr_intentos(img_original) -> dict:
     if mejor_score < 4:
         _probar(_CONFIGS_FULL)
 
-    return mejor_datos
+    return _completar_titular_pregunta_vertical(img_original, mejor_datos)
 
 
 def procesar_imagen(ruta: Path) -> dict:

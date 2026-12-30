@@ -69,6 +69,38 @@ def banco_por_cbu(cbu: str) -> str:
     return CODIGOS_ENTIDAD.get(cbu[:3], "")
 
 
+def cbu_valido(numero: str) -> bool:
+    if not isinstance(numero, str):
+        numero = str(numero or "")
+    numero = numero.strip()
+    if len(numero) != 22 or not numero.isdigit():
+        return False
+    digitos = [int(d) for d in numero]
+    pesos_1 = (7, 1, 3, 9, 7, 1, 3)
+    dv_1 = (10 - sum(d * p for d, p in zip(digitos[:7], pesos_1)) % 10) % 10
+    if dv_1 != digitos[7]:
+        return False
+    pesos_2 = (3, 9, 7, 1, 3, 9, 7, 1, 3, 9, 7, 1, 3)
+    dv_2 = (10 - sum(d * p for d, p in zip(digitos[8:21], pesos_2)) % 10) % 10
+    return dv_2 == digitos[21]
+
+
+def cuit_valido(cuit: str) -> bool:
+    if not isinstance(cuit, str):
+        cuit = str(cuit or "")
+    digitos_txt = "".join(ch for ch in cuit if ch.isdigit())
+    if len(digitos_txt) != 11:
+        return False
+    digitos = [int(d) for d in digitos_txt]
+    pesos = (5, 4, 3, 2, 7, 6, 5, 4, 3, 2)
+    verificador = 11 - sum(d * p for d, p in zip(digitos[:10], pesos)) % 11
+    if verificador == 11:
+        verificador = 0
+    if verificador == 10:
+        return False
+    return verificador == digitos[10]
+
+
 if __name__ == "__main__":
     assert banco_por_cbu("0110031030003121658665") == "Nación"
     assert banco_por_cbu("0970003155003065660019") == "Provincia del Neuquén"

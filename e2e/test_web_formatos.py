@@ -21,6 +21,7 @@ FONT_BOLD = r"C:\Windows\Fonts\arialbd.ttf"
 IMG_A = "a_transferencia_ficticia.png"
 IMG_B = "b_cbu_ficticio.png"
 IMG_C = "c_cvu_ficticio.png"
+IMG_D = "d_foto_ficticia.png"
 
 
 def _font(size, bold=False):
@@ -44,26 +45,26 @@ def _generar_imagenes(destino: Path):
     _centered(d, 720, 260, "¿Le querés transferir a", _font(40), (90, 90, 90))
     _centered(d, 720, 380, "CARLA", _font(72, True), (20, 20, 20))
     _centered(d, 720, 490, "BEATRIZ,FICTICIA?", _font(72, True), (20, 20, 20))
-    d.text((60, 760), "CUIT: 27 - 12345678 - 0", font=_font(42), fill=(20, 20, 20))
+    d.text((60, 760), "CUIT: 27 - 34567890 - 0", font=_font(42), fill=(20, 20, 20))
     d.text((60, 880), "Banco        Provincia BA", font=_font(40), fill=(20, 20, 20))
     d.text((60, 990), "Alias        PRUEBA.TEST", font=_font(40), fill=(20, 20, 20))
-    d.text((60, 1100), "CBU        0140000000000000000001", font=_font(40), fill=(20, 20, 20))
+    d.text((60, 1100), "CBU        0140000712345678901233", font=_font(40), fill=(20, 20, 20))
     img.save(destino / IMG_A)
 
     img = Image.new("RGB", (1080, 320), "white")
     d = ImageDraw.Draw(img)
     d.text((60, 55), "Ficticia Carla Beatriz", font=_font(64, True), fill=(20, 20, 20))
-    d.text((60, 145), "CUIT: 27-12345678-0", font=_font(38), fill=(120, 120, 120))
+    d.text((60, 145), "CUIT: 27-41827364-5", font=_font(38), fill=(120, 120, 120))
     d.text((60, 220), "Santander", font=_font(44, True), fill=(200, 30, 30))
-    d.text((60, 275), "$/USD · CBU 0720000000000000000001", font=_font(34), fill=(40, 40, 40))
+    d.text((60, 275), "$/USD · CBU 0720000798765432109877", font=_font(34), fill=(40, 40, 40))
     img.save(destino / IMG_B)
 
     img = Image.new("RGB", (1080, 360), "white")
     d = ImageDraw.Draw(img)
     d.text((60, 45), "Rosa Prueba Inventada", font=_font(62, True), fill=(20, 20, 20))
-    d.text((60, 130), "CUIT: 27-87654321-0", font=_font(38), fill=(120, 120, 120))
+    d.text((60, 130), "CUIT: 27-59283746-9", font=_font(38), fill=(120, 120, 120))
     d.text((60, 195), "Mercado Pago", font=_font(44, True), fill=(0, 120, 200))
-    d.text((60, 250), "$ · CVU 0000003100000000000001", font=_font(34), fill=(40, 40, 40))
+    d.text((60, 250), "$ · CVU 0000013098765432109877", font=_font(34), fill=(40, 40, 40))
     d.text(
         (60, 310),
         "alias.ficticio.cortado.por.borde.derecho.0123456789",
@@ -72,7 +73,24 @@ def _generar_imagenes(destino: Path):
     )
     img.save(destino / IMG_C)
 
-    return [destino / IMG_A, destino / IMG_B, destino / IMG_C]
+    img = Image.new("RGB", (1200, 480), (228, 228, 228))
+    d = ImageDraw.Draw(img)
+    d.ellipse((60, 120, 300, 360), fill=(30, 90, 200))
+    iniciales = _font(96, True)
+    box = d.textbbox((0, 0), "AF", font=iniciales)
+    d.text(
+        (180 - (box[2] - box[0]) // 2 - box[0], 240 - (box[3] - box[1]) // 2 - box[1]),
+        "AF",
+        font=iniciales,
+        fill=(255, 255, 255),
+    )
+    d.text((360, 70), "APELLIDO FICTICIO", font=_font(56, True), fill=(20, 20, 20))
+    d.text((360, 170), "BANCO DE LA NACION ARGENTINA", font=_font(34, True), fill=(20, 20, 20))
+    d.text((360, 250), "CUIT: 27 - 83746502 - 3", font=_font(36), fill=(60, 60, 60))
+    d.text((360, 330), "CBU/CVU 0110000645678901234564", font=_font(36), fill=(40, 40, 40))
+    img.save(destino / IMG_D)
+
+    return [destino / IMG_A, destino / IMG_B, destino / IMG_C, destino / IMG_D]
 
 
 def _puerto_libre():
@@ -205,28 +223,34 @@ class TestWebFormatos(unittest.TestCase):
             self.assertTrue(final_path.exists(), "no se generó tesseract.csv")
 
             _, full_rows = _leer_csv(full_path)
-            self.assertEqual(len(full_rows), 3, f"filas en tesseract_full.csv: {full_rows}")
+            self.assertEqual(len(full_rows), 4, f"filas en tesseract_full.csv: {full_rows}")
             por_imagen = {r["imagen"]: r for r in full_rows}
-            self.assertEqual(set(por_imagen), {IMG_A, IMG_B, IMG_C})
+            self.assertEqual(set(por_imagen), {IMG_A, IMG_B, IMG_C, IMG_D})
 
             esperado = {
                 IMG_A: {
                     "titular": "Carla Beatriz Ficticia",
                     "banco": {"Provincia", "Provincia BA"},
-                    "CBU": "0140000000000000000001",
-                    "CUIT": "27-12345678-0",
+                    "CBU": "0140000712345678901233",
+                    "CUIT": "27-34567890-0",
                 },
                 IMG_B: {
                     "titular": "Ficticia Carla Beatriz",
                     "banco": "Santander",
-                    "CBU": "0720000000000000000001",
-                    "CUIT": "27-12345678-0",
+                    "CBU": "0720000798765432109877",
+                    "CUIT": "27-41827364-5",
                 },
                 IMG_C: {
                     "titular": "Rosa Prueba Inventada",
                     "banco": "Mercado Pago",
                     "CBU": "N/A",
-                    "CUIT": "27-87654321-0",
+                    "CUIT": "27-59283746-9",
+                },
+                IMG_D: {
+                    "titular": "Apellido Ficticio",
+                    "banco": "Nación",
+                    "CBU": "0110000645678901234564",
+                    "CUIT": "27-83746502-3",
                 },
             }
             for nombre, campos in esperado.items():
@@ -241,9 +265,16 @@ class TestWebFormatos(unittest.TestCase):
 
             fieldnames, final_rows = _leer_csv(final_path)
             self.assertEqual(fieldnames, ["CBU", "CUIT", "titular", "banco"])
-            self.assertEqual(len(final_rows), 2, f"filas en tesseract.csv: {final_rows}")
+            self.assertEqual(len(final_rows), 3, f"filas en tesseract.csv: {final_rows}")
             cbus = {(r.get("CBU") or "").strip() for r in final_rows}
-            self.assertEqual(cbus, {"0140000000000000000001", "0720000000000000000001"})
+            self.assertEqual(
+                cbus,
+                {
+                    "0140000712345678901233",
+                    "0720000798765432109877",
+                    "0110000645678901234564",
+                },
+            )
             self.assertNotIn("N/A", cbus)
         finally:
             context.close()

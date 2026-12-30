@@ -28,4 +28,5 @@ Mapa de funcionalidades existentes en la consola y en la web de OCR-MultiPhase.
 | BENCHMARK DE MOTORES | `python benchmark_ocr.py` (tecla S para saltear el motor actual) |
 | LEER PANTALLA "¿LE QUERÉS TRANSFERIR A NOMBRE?" | Consola: `python extract.py --carpeta ./imagenes` > Web: "/" > Botón "subir archivo ▾" > Opción "ZIP / imágenes sueltas" |
 | LEER RECORTE SIN ETIQUETA DE TITULAR CON CBU | Consola: `python extract.py --carpeta ./imagenes` > Web: "/" > Botón "subir archivo ▾" > Opción "ZIP / imágenes sueltas" |
+| LEER FOTO DE PANTALLA CON CBU/CVU | Consola: `python extract.py --carpeta ./imagenes` > Web: "/" > Botón "subir archivo ▾" > Opción "ZIP / imágenes sueltas" |
 | LEER RECORTE SIN ETIQUETA DE TITULAR CON CVU | Consola: `python extract.py --carpeta ./imagenes` (CBU "N/A" y la fila CVU se quita del CSV final; queda en resultados/resultado1_full.csv) > Web: "/" > Botón "subir archivo ▾" > Opción "ZIP / imágenes sueltas" (quita la fila del CSV final y la conserva en benchmark_results/tesseract_full.csv) |
